@@ -1,0 +1,10 @@
+{
+  "language": "markdown",
+  "source": "quarry/README.md",
+  "expected": [
+    {
+      "kind": "paragraph-edited",
+      "subject": "Quarry is a search engine built from scratch in TypeScrip..."
+    }
+  ]
+}

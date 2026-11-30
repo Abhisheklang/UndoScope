@@ -8,12 +8,19 @@ twenty minutes ago or what changed in it.
 
 The timeline does not stop at line counts. For Rust, TypeScript/
 JavaScript and Python files it names what changed in the code: a function
-renamed, a parameter added, a block moved. Anything it cannot name gets
-an honestly labelled line diff instead.
+renamed, a parameter added, a block moved. Markdown and plain text files
+get the same treatment in prose terms: a heading renamed, a paragraph
+edited, a section moved. A function that moves to another file is
+reported as one move, on both files, not as a deletion and an unrelated
+addition. Anything it cannot name gets an honestly labelled line diff
+instead.
 
-This is v1.0: the watcher and store from v0.1, the semantic core from
-v0.5, and a local web UI served by the tool itself, with folder rewind
-and retention rules.
+This is v1.2: the watcher and store from v0.1, the semantic core from
+v0.5, the local web UI, folder rewind and retention rules from v1.0,
+prose events, cross-file move detection and history search from v1.1,
+and on top of those a periodic watcher sweep that recovers changes
+whose filesystem events were lost, plus verified Windows and macOS
+builds.
 
 ## The measured numbers
 
@@ -24,7 +31,14 @@ down so they can be re-run.
 - Capture reliability: in the burst gate, 10,000 files were created in a
   watched folder and 2,000 of them then modified. The index ended with
   exactly 10,000 files and 12,000 versions, and the stored contents of
-  200 sampled files matched byte for byte. Zero missed versions.
+  200 sampled files matched byte for byte. Zero missed versions. The
+  gate now passes in the flat layout too (all 10,000 files in one
+  directory), and the watcher's 30 second sweep recovers changes whose
+  events were lost, proven in the v1.2 gate notes below.
+- Sweep cost: one sweep of a settled 10,000-file tree takes about
+  58 ms and reads no file contents; on a 150-file tree it takes about
+  1 ms. At the 30 second interval that is about 0.2% of one core on
+  the big tree and nothing worth measuring on the small one.
 - Dedup: watching the quarry repository and then editing 17 files and
   duplicating its source and docs trees left the store holding
   22,613,873 raw bytes in 14,994,683 stored bytes: a 1.51x dedup ratio,
@@ -36,6 +50,15 @@ down so they can be re-run.
   delete plus an add. Read the caveat in the v0.5 gate notes below
   before quoting that number: 40 single-edit cases, built by the same
   person who built the engine.
+- Prose and cross-file accuracy (v1.1): on 15 labelled prose cases
+  (heading renames, paragraph edits and moves, a section move, list
+  changes, in a real README and a small notes file) the prose engine
+  scored 100% precision and 100% recall, 18 of 18 events. On 7
+  cross-file cases (moves between files, a move with an edit, a move
+  into a new file, a move with a rename, and a false-friend pair that
+  must not match) cross-file detection scored 100% and 100%, 12 of 12
+  events, with the false friend correctly left unpaired. Same caveat
+  as the code corpus: single-edit cases, built by the engine's author.
 - Storage overhead: a store is the blobs plus a SQLite index. The
   dedup numbers above count content bytes in blobs; the index for the
   burst corpus (10,000 files, 12,000 versions) measured 4,149,248
@@ -62,18 +85,25 @@ its own README:
   UndoScope's timeline names structural events for code, with the line
   counts kept as the fallback.
 - It is a desktop app covering Linux, Windows and macOS. UndoScope is a
-  CLI plus a localhost web page, verified on Linux only so far.
+  CLI plus a localhost web page; as of v1.2 its release build, test
+  suite and semantic eval run green on all three platforms in CI (see
+  the v1.2 gate notes).
 
 ## What works today
 
 - `watch` follows one folder in the foreground and captures every
   change, with a short debounce so an editor saving a file five times
-  in a burst produces one version, not five half-written ones.
+  in a burst produces one version, not five half-written ones. Every
+  30 seconds it also sweeps the tree and records whatever the
+  filesystem events missed, deletions included: a dropped event used
+  to mean a lost version, and now it means a version that arrives up
+  to half a minute late.
 - `serve` opens a web UI on http://127.0.0.1:7878 (localhost only): the
-  file list, the timeline with its semantic events, a page per version
-  with a folded line diff and the content, restore buttons, a folder
-  rewind form, retention controls, and a pause button that stops
-  capture without stopping the watcher.
+  file list, the timeline with its semantic events, a search page over
+  the whole history, a page per version with a folded line diff and
+  the content, restore buttons, a folder rewind form, retention
+  controls, and a pause button that stops capture without stopping
+  the watcher.
 - Content-addressed storage: each unique file content is stored once,
   by its BLAKE3 hash, no matter how many files or versions share it.
 - Ignore rules in .gitignore syntax are respected, with or without a
@@ -84,6 +114,22 @@ its own README:
   moves are similarity-based guesses, so they are labelled detected and
   carry a confidence; plain additions, removals and signature or body
   changes are not guesses and are stated flatly.
+- Prose events for Markdown and plain text files, in the same timeline
+  and the same words: `renamed the heading `Setup` to `Setup steps``,
+  `edited the paragraph ...`, `moved the section `Roadmap``. A
+  paragraph rewritten beyond recognition is reported honestly as a
+  removal plus an addition, not dressed up as an edit.
+- Cross-file moves: when a function leaves one file and a highly
+  similar one arrives in another file in the same capture window (one
+  scan, or one burst of saves), both versions say so: `moved `greet`
+  to `b.py` (detected, 1.00 confidence)` and `moved `greet` from
+  `a.py``. The window is the evidence; changes that land in separate
+  bursts are never paired after the fact.
+- `search` looks across the whole history: a text finds versions whose
+  content contains it (including versions that no longer exist on
+  disk) and events that mention it, and `--kind` lists every event of
+  one kind, so "show every rename in this folder" is one command. The
+  web UI has the same search on its own page.
 - `restore` puts a file back to any recorded version. The current state
   is captured as a snapshot first, so a restore can itself be undone by
   restoring to that snapshot.
@@ -101,6 +147,32 @@ its own README:
 - Deleted files are recorded too, and restoring an earlier version
   brings them back.
 
+## Install
+
+Three ways, in the order most people will want them:
+
+- From source with cargo: `cargo install --git
+  https://github.com/Abhisheklang/UndoScope --bin undoscope`, or
+  clone the repo and `cargo build --release`. This is the route
+  that works today.
+- Release binaries: a workflow builds one binary per platform
+  (Linux x86_64, Windows x86_64, macOS arm64 and macOS x86_64) on
+  every version tag and attaches them to a GitHub release. The v1.2
+  tags have not produced a published release yet: GitHub's macOS
+  arm64 runners spent release day cancelling queued jobs before a
+  runner was ever assigned, and the publish step waits for all four
+  binaries. The Linux and Windows binaries from those runs are on
+  the workflow run pages as artifacts, and the full story is in the
+  v1.2 gate notes below. When a release is published, note the
+  binaries are unsigned: macOS wants a right-click and Open the
+  first time, and Windows may show its SmartScreen prompt.
+- What is verified where: Linux is the development platform and is
+  verified end to end by hand. Windows and macOS are verified by CI
+  on real runners (GitHub Actions windows-latest and macos-latest):
+  the release build, the full test suite and the semantic eval run
+  there on every push. That is not the same as a long soak on a
+  physical machine, and the honest limits below say so.
+
 ## Usage
 
 ```
@@ -109,6 +181,8 @@ cargo build --release
 undoscope watch ~/work/notes --store ~/work/.undoscope-store
 undoscope serve --store ~/work/.undoscope-store
 undoscope timeline shopping-list.txt --store ~/work/.undoscope-store
+undoscope search greet --store ~/work/.undoscope-store
+undoscope search --kind function-renamed --store ~/work/.undoscope-store
 undoscope restore shopping-list.txt --version 4 --store ~/work/.undoscope-store
 undoscope rewind --at 2026-11-30T14:25 --store ~/work/.undoscope-store
 undoscope prune --older-than-days 90 --max-mb 500 --store ~/work/.undoscope-store
@@ -139,6 +213,109 @@ and GitHub's Primer principles, both read live, and DESIGN.md says
 exactly that.
 
 ## Gate results
+
+### v1.2 (2026-11-30)
+
+- The watcher gained a periodic sweep, aimed at the one soft spot the
+  v1.1 work had exposed: in a flat folder (10,000 files in a single
+  directory) a burst could stall per-path capture, because a path
+  whose one capture attempt failed at the wrong moment was never
+  looked at again. Every 30 seconds the watcher now re-walks the
+  tree, records edits and creations the events missed, and records
+  deletions of files whose delete event never arrived. Unchanged
+  files are settled by stat alone (size matches, and an mtime no
+  newer than the latest version's capture time) and are never read;
+  only a file that fails that check is hashed and decided for sure.
+- Sweep recovery, proven deterministically: with capture paused (the
+  state in which the watcher drains and drops every event), a file
+  was edited, a file deleted and a file created. None of it was
+  recorded while paused. After unpausing, the sweep recorded all
+  three, and the watcher logged the pickup.
+- Burst gates, both layouts, against the v1.2 binary: the flat gate
+  (10,000 files in one directory, then 2,000 modified) ended at
+  exactly 10,000 files and 12,000 versions with 200 sampled files
+  byte for byte, and the original nested gate (100 directories of
+  100) passed unchanged. In the flat run the event path happened to
+  drop nothing, so the gate alone does not prove recovery; the
+  paused run above does.
+- Sweep idle cost, measured on this machine with a timing harness
+  against the release build: a sweep of a settled 10,000-file tree
+  takes about 58 ms and reads no file contents, where a full rescan
+  of the same tree takes about 242 ms. On a 150-file tree a sweep
+  takes about 1 ms. At a 30 second interval, the 10,000-file figure
+  is about 0.2% of one core.
+- Platforms: CI now runs on every push on ubuntu-latest,
+  windows-latest and macos-latest, and each job builds the release
+  binary, runs the full test suite and runs the semantic eval. All
+  three were green on the v1.2 code with no platform-specific fixes
+  needed: run 46404496574, jobs 141799178423 (Ubuntu), 141799177945
+  (Windows) and 141799178759 (macOS). The eval numbers are the same
+  on every platform: code 40 of 40, prose 18 of 18, cross-file 12 of
+  12. A .gitattributes file pins LF line endings on checkout so the
+  corpus is scored on the same bytes everywhere.
+- Test suite: 53 tests, all passing: the 50 from v1.1 plus 3 sweep
+  tests (a missed edit and a missed delete recovered, an unchanged
+  tree recording nothing, a same-size edit still read and caught).
+- Release: tags v1.2.0, v1.2.1, v1.2.2 and v1.2.3 were cut, and the
+  release workflow builds the four platform binaries and publishes
+  them as a GitHub release. No release has been published yet. The
+  Linux and Windows builds succeeded in every release run, and the
+  macOS x86_64 build succeeded in the first one; every later macOS
+  job was cancelled in GitHub's queue with the annotation "The job
+  was not acquired by Runner of type hosted even after multiple
+  attempts", next to a notice about macOS arm64 capacity
+  constraints, and the publish step, which needs all four binaries,
+  never ran. The re-cuts were plumbing, not code: v1.2.1 because
+  this repo's API token cannot re-run a workflow run (403 on the
+  re-run and dispatch endpoints), v1.2.2 and v1.2.3 while the macOS
+  builds were reshaped from two jobs into one (one attempt used the
+  macos-14 label, which is not a supported configuration here; that
+  was my mistake and it is fixed). The workflow is armed: the next
+  tag cut once macOS runners are being assigned again publishes the
+  release with no further changes. The same cancellations hit the
+  CI macOS job on the later commits, so the macOS green above is
+  from the runs on the v1.2 code itself; Ubuntu and Windows have
+  been green on every commit.
+
+### v1.1 (2026-11-30)
+
+The labelled corpus grew two more parts next to the code corpus, all
+run by `cargo run --release --bin eval` and reported in
+`eval/results.md`, each scored separately:
+
+- Prose: 15 cases, 18 labelled events, built from scripted edits to
+  this repo's neighbour README (quarry's) plus a small hand-written
+  notes file. Precision 100% (18 of 18), recall 100% (18 of 18).
+  Per kind: heading-added 1/1, heading-removed 1/1, heading-renamed
+  2/2, section-moved 1/1, paragraph-added 4/4, paragraph-removed 4/4,
+  paragraph-edited 3/3, paragraph-moved 2/2. One case was redesigned
+  while building the corpus, and the reason is worth more than the
+  number: moving a section one place down, past a smaller neighbour,
+  is ambiguous from order alone (either section could have been the
+  one cut), and the engine blames the smaller of the two. The shipped
+  case moves a section a long way, where the answer is not ambiguous.
+- Cross-file: 7 cases, 12 labelled events, run through the real
+  capture path into a real store. Precision 100% (12 of 12), recall
+  100% (12 of 12): a move between two Python files, the same move with
+  a body edit on the way, a move into a file that did not exist yet, a
+  Rust move, a TypeScript move, a TypeScript move with a rename on the
+  way, and a false-friend pair (a function removed here, a different
+  function with a passing resemblance added there) that was correctly
+  left unpaired.
+- The code corpus is unchanged: 100% precision, 100% recall, 40 of
+  40, re-run against the v1.1 engine.
+- Test suite: 50 tests, all passing: 24 unit, 5 capture round-trip, 4
+  semantic integration, 5 retention and rewind, 4 prose integration,
+  5 cross-file integration, 3 search integration.
+- The v0.1 burst gate re-ran against the v1.1 binary and passed:
+  10,000 files, 12,000 versions, 200 sampled files byte for byte,
+  zero missed versions.
+- A live end-to-end run against a real watcher: a function moved from
+  one Python file to another inside one save burst and appeared in
+  the CLI timeline and the web UI as a move on both files at 1.00
+  confidence, a Markdown heading rename and paragraph move appeared
+  alongside it, and CLI and UI searches (by text and by event kind)
+  found all of them.
 
 ### v1.0 (2026-11-30)
 
@@ -218,12 +395,29 @@ this repo, with the ground truth known by construction. Run it with
 
 ## Honest limits
 
-- Semantic events cover Rust, TypeScript/JavaScript and Python only.
-  Other languages, unparsable code and files over 8 MB get the plain
-  line diff, honestly labelled.
+- Semantic events cover Rust, TypeScript/JavaScript and Python for
+  code, and Markdown and plain text for prose. Other languages,
+  unparsable code and files over 8 MB get the plain line diff,
+  honestly labelled.
 - Renames and moves are similarity guesses with a confidence, and they
   will sometimes be wrong. A renamed type reads as a removal plus an
   addition, not a rename.
+- Cross-file moves are only detected inside one capture window: one
+  scan, or one burst of saves the watcher debounces together. Move a
+  function, wait a minute, then save the other file, and history will
+  show a removal and an addition, because the pairing evidence is
+  gone. The confidence is the rename score, and a similar-but-distinct
+  function arriving in the same window can in principle be paired by
+  mistake; the corpus has one such false-friend case and it stays
+  unpaired, but one case is not a proof.
+- When two neighbouring sections swap places, order alone cannot say
+  which one was cut and pasted. The prose engine blames the smaller
+  of the two and labels it detected, like every other guess.
+- Inside a Markdown file, code blocks are matched as whole blocks or
+  not at all: editing the inside of a code block produces no prose
+  event, only the line counts. A heading that changes level reads as
+  a removal plus an addition. Setext headings (underlined with === or
+  ---) are not recognised; ATX headings (starting with #) are.
 - Blobs are stored uncompressed. On text-heavy histories a compressing
   tool keeps the same history in fewer bytes.
 - One folder per watch process, and the process has to be running for
@@ -232,8 +426,16 @@ this repo, with the ground truth known by construction. Run it with
   went in between are gone.
 - The web UI binds to localhost and has no authentication, because it
   is meant for the machine the folder is on. Do not expose it.
-- Linux is the only platform this has run on so far. Windows and macOS
-  are untested.
+- Windows and macOS are verified by CI on GitHub's runners (release
+  build, full test suite, eval), not by a long soak on physical
+  machines. Watcher behaviour over weeks of real use on those
+  platforms is still unproven, and the macOS x86_64 binary is a
+  cross build from an arm64 runner.
+- The sweep's quick check trusts size and mtime. A tool that copies
+  a file in while preserving an old mtime (cp -p, tar) can make a
+  changed file look unchanged to the sweep until its next real edit.
+  The check only ever skips a read: the event path is unaffected,
+  and a full scan still reads everything.
 - Binary files are versioned like everything else but never diffed.
 - This is history, not backup. If the disk dies, the store dies with
   it, unless you point `--store` at another disk yourself.
@@ -246,6 +448,6 @@ cargo run --release --bin eval
 ```
 
 The code is a small library (store, capture, diff, watch, semantic,
-web) with a thin CLI on top, so the capture engine can be tested
+prose, web) with a thin CLI on top, so the capture engine can be tested
 without the watcher. The web UI is rendered by the binary itself: no
 frontend build step, no assets on disk.

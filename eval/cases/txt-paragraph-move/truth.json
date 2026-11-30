@@ -1,0 +1,10 @@
+{
+  "language": "text",
+  "source": "hand-written notes fixture",
+  "expected": [
+    {
+      "kind": "paragraph-moved",
+      "subject": "We will pair up for the exercises after the first talk, a..."
+    }
+  ]
+}

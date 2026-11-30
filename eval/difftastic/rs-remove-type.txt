@@ -14,7 +14,7 @@
  19        pub lines_added: Option<i64>,
  20        pub lines_removed: Option<i64>,
  21    }
-    12 #[derive(Debug, Default)]
-    13 pub struct Stats {
-    14     pub files: i64,
+    12 // One row of the file list: a path and the shape of its latest version.
+    13 #[derive(Debug)]
+    14 pub struct FileSummary {
 

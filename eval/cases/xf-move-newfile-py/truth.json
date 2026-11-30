@@ -1,0 +1,21 @@
+{
+  "language": "python",
+  "source": "pointgoblin/backend/app/events.py -> new file bus.py",
+  "group": "cross-file",
+  "from_name": "events.py",
+  "to_name": "bus.py",
+  "expected": [
+    {
+      "kind": "block-moved-across-files",
+      "subject": "create_bus",
+      "side": "from",
+      "to": "bus.py"
+    },
+    {
+      "kind": "block-moved-across-files",
+      "subject": "create_bus",
+      "side": "to",
+      "to": "events.py"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "language": "markdown",
+  "source": "quarry/README.md",
+  "expected": [
+    {
+      "kind": "paragraph-edited",
+      "subject": "**Snippets** \u2014 cut around the first match, query terms hi..."
+    }
+  ]
+}

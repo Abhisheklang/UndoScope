@@ -1,0 +1,21 @@
+{
+  "language": "typescript",
+  "source": "quarry/src/text.ts -> crawler.ts",
+  "group": "cross-file",
+  "from_name": "text.ts",
+  "to_name": "crawler.ts",
+  "expected": [
+    {
+      "kind": "block-moved-across-files",
+      "subject": "stem",
+      "side": "from",
+      "to": "crawler.ts"
+    },
+    {
+      "kind": "block-moved-across-files",
+      "subject": "stemWord",
+      "side": "to",
+      "to": "text.ts"
+    }
+  ]
+}

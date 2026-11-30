@@ -1,0 +1,21 @@
+{
+  "language": "python",
+  "source": "pointgoblin/backend/app/events.py -> errors.py",
+  "group": "cross-file",
+  "from_name": "events.py",
+  "to_name": "errors.py",
+  "expected": [
+    {
+      "kind": "block-moved-across-files",
+      "subject": "display_id",
+      "side": "from",
+      "to": "errors.py"
+    },
+    {
+      "kind": "block-moved-across-files",
+      "subject": "display_id",
+      "side": "to",
+      "to": "events.py"
+    }
+  ]
+}

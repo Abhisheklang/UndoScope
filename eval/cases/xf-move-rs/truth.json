@@ -1,0 +1,21 @@
+{
+  "language": "rust",
+  "source": "undoscope/src/timefmt.rs -> diff.rs",
+  "group": "cross-file",
+  "from_name": "timefmt.rs",
+  "to_name": "diff.rs",
+  "expected": [
+    {
+      "kind": "block-moved-across-files",
+      "subject": "human_bytes",
+      "side": "from",
+      "to": "diff.rs"
+    },
+    {
+      "kind": "block-moved-across-files",
+      "subject": "human_bytes",
+      "side": "to",
+      "to": "timefmt.rs"
+    }
+  ]
+}
