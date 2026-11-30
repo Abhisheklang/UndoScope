@@ -14,10 +14,18 @@ undoscope: local file history
 
 usage:
   undoscope watch <folder> [--store <dir>]
+  undoscope serve [--store <dir>] [--port <n>]
   undoscope timeline [<path>] [--store <dir>] [--limit <n>]
   undoscope restore <path> --version <id> [--store <dir>]
   undoscope show <path> --version <id> [--store <dir>]
+  undoscope rewind --at <time> [--store <dir>]
+  undoscope prune [--older-than-days <n>] [--max-mb <n>] [--store <dir>]
   undoscope stats [--store <dir>]
+
+serve opens the web UI on http://127.0.0.1:<port> (default 7878),
+localhost only. rewind takes a unix time in milliseconds or a UTC
+time like 2026-11-30T14:25. prune removes old versions by age, by
+store size, or both; the latest version of a file is always kept.
 
 Paths are taken relative to the watched folder unless absolute.
 Times are UTC.";
@@ -26,6 +34,10 @@ struct Args {
     store: Option<PathBuf>,
     version: Option<i64>,
     limit: i64,
+    port: u16,
+    at: Option<String>,
+    older_than_days: Option<i64>,
+    max_mb: Option<i64>,
     positional: Vec<String>,
 }
 
@@ -34,6 +46,10 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
         store: None,
         version: None,
         limit: 30,
+        port: 7878,
+        at: None,
+        older_than_days: None,
+        max_mb: None,
         positional: Vec::new(),
     };
     let mut i = 0;
@@ -57,6 +73,33 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
                     .get(i)
                     .and_then(|v| v.parse::<i64>().ok())
                     .ok_or("--limit needs a number")?;
+            }
+            "--port" => {
+                i += 1;
+                args.port = rest
+                    .get(i)
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .ok_or("--port needs a port number")?;
+            }
+            "--at" => {
+                i += 1;
+                args.at = rest.get(i).cloned();
+            }
+            "--older-than-days" => {
+                i += 1;
+                args.older_than_days = Some(
+                    rest.get(i)
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .ok_or("--older-than-days needs a number")?,
+                );
+            }
+            "--max-mb" => {
+                i += 1;
+                args.max_mb = Some(
+                    rest.get(i)
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .ok_or("--max-mb needs a number")?,
+                );
             }
             other => args.positional.push(other.to_string()),
         }
@@ -210,6 +253,61 @@ fn cmd_show(args: Args) -> io::Result<()> {
     }
 }
 
+fn cmd_serve(args: Args) -> io::Result<()> {
+    let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    undoscope::web::serve(&store_dir, args.port)
+}
+
+fn cmd_rewind(args: Args) -> io::Result<()> {
+    let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut store = Store::open(&store_dir, false)?;
+    let at_raw = args
+        .at
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rewind needs --at <time>"))?;
+    let at = undoscope::web::parse_moment(&at_raw).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "the --at time could not be read")
+    })?;
+    let root = store.root()?;
+    let report = capture::rewind_folder(&mut store, &root, at)?;
+    println!(
+        "rewound {} to {}: {} restored, {} removed, {} already there",
+        root.display(),
+        fmt_ts(at),
+        report.restored,
+        report.removed,
+        report.unchanged
+    );
+    println!("the state before this rewind was captured as snapshot versions");
+    println!(
+        "to undo it: undoscope rewind --at {}",
+        report.started_at - 1
+    );
+    Ok(())
+}
+
+fn cmd_prune(args: Args) -> io::Result<()> {
+    let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if args.older_than_days.is_none() && args.max_mb.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "prune needs at least one rule: --older-than-days <n> or --max-mb <n>",
+        ));
+    }
+    let mut store = Store::open(&store_dir, false)?;
+    let older_than = args
+        .older_than_days
+        .map(|d| undoscope::store::now_millis() - d * 86_400_000);
+    let cap = args.max_mb.map(|m| m * 1024 * 1024);
+    let report = store.prune(older_than, cap)?;
+    println!(
+        "pruned {} versions and {} blobs, freed {}",
+        report.versions_removed,
+        report.blobs_removed,
+        human_bytes(report.bytes_freed)
+    );
+    Ok(())
+}
+
 fn cmd_stats(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let store = Store::open(&store_dir, false)?;
@@ -259,9 +357,12 @@ fn main() -> ExitCode {
     };
     let result = match cmd {
         "watch" => cmd_watch(args),
+        "serve" => cmd_serve(args),
         "timeline" => cmd_timeline(args),
         "restore" => cmd_restore(args),
         "show" => cmd_show(args),
+        "rewind" => cmd_rewind(args),
+        "prune" => cmd_prune(args),
         "stats" => cmd_stats(args),
         other => {
             eprintln!("error: unknown command '{other}'\n\n{USAGE}");
