@@ -91,7 +91,7 @@ fn record(
     let counts = match prev {
         Some(p) => match &p.hash {
             Some(old_hash) => store
-                .read_blob(old_hash)
+                .read_content(old_hash)
                 .ok()
                 .and_then(|old| diff::line_counts(&old, bytes)),
             None => None,
@@ -102,7 +102,7 @@ fn record(
         Some((a, r)) => (Some(a), Some(r)),
         None => (None, None),
     };
-    let hash = store.put_blob(bytes)?;
+    let hash = store.put_content(bytes)?;
     let id = store.add_version(
         rel,
         Some(&hash),
@@ -142,7 +142,7 @@ fn attach_events(
             let events = match prev {
                 Some(p) => match &p.hash {
                     Some(old_hash) => store
-                        .read_blob(old_hash)
+                        .read_content(old_hash)
                         .map(|old| {
                             if prose::is_prose(rel) {
                                 prose::analyze_prose(rel, &old, bytes)
@@ -170,7 +170,7 @@ fn content_before(store: &Store, path: &str, version_id: i64) -> Option<Vec<u8>>
     let history = store.versions_for(path).ok()?;
     let prev = history.iter().filter(|v| v.id < version_id).max_by_key(|v| v.id)?;
     let hash = prev.hash.as_ref()?;
-    store.read_blob(hash).ok()
+    store.read_content(hash).ok()
 }
 
 struct MoveCandidate {
@@ -232,7 +232,7 @@ pub fn cross_file_moves(store: &Store, version_ids: &[i64]) -> io::Result<usize>
                 }
                 if !added.is_empty() {
                     if let Some(hash) = &v.hash {
-                        if let Ok(bytes) = store.read_blob(hash) {
+                        if let Ok(bytes) = store.read_content(hash) {
                             let fns = semantic::functions_in(&v.path, &bytes);
                             for name in added {
                                 if let Some(f) = fns.iter().find(|f| f.name == name) {
@@ -262,7 +262,7 @@ pub fn cross_file_moves(store: &Store, version_ids: &[i64]) -> io::Result<usize>
             }
             "created" => {
                 if let Some(hash) = &v.hash {
-                    if let Ok(bytes) = store.read_blob(hash) {
+                    if let Ok(bytes) = store.read_content(hash) {
                         created.push((id, v.path.clone(), bytes));
                     }
                 }
@@ -398,9 +398,34 @@ pub fn scan_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
     Ok(count)
 }
 
+// Directory names that hold machine-generated content: dependency
+// trees, build output, tool caches. They are never captured, on top
+// of whatever .gitignore says, because their contents are regenerated
+// by tools and watching them drowns the history that matters. The
+// list stays tight on purpose: names like dist or build are not on
+// it, because those hold hand-written files often enough.
+pub fn builtin_skip_dir(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            "node_modules"
+                | "target"
+                | "__pycache__"
+                | ".cache"
+                | ".venv"
+                | "venv"
+                | ".next"
+                | ".turbo"
+                | ".gradle"
+                | ".pytest_cache"
+                | ".mypy_cache"
+        )
+    )
+}
+
 // The one tree walk every scan shares: .gitignore rules apply, the
-// .git folder and the store itself (if it sits inside the root) are
-// never entered.
+// .git folder, the built-in skip list and the store itself (if it
+// sits inside the root) are never entered.
 fn build_walker(root: &Path, store_dir: &Path) -> Walk {
     let store_dir = store_dir.to_path_buf();
     WalkBuilder::new(root)
@@ -413,6 +438,14 @@ fn build_walker(root: &Path, store_dir: &Path) -> Walk {
         .filter_entry(move |entry| {
             let p = entry.path();
             if p.file_name().map(|n| n == ".git").unwrap_or(false) {
+                return false;
+            }
+            // Depth 0 is the root itself: a folder named like a skip
+            // entry is still watchable when it is the chosen root.
+            if entry.depth() > 0
+                && entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && p.file_name().map(builtin_skip_dir).unwrap_or(false)
+            {
                 return false;
             }
             if p.starts_with(&store_dir) {
@@ -548,7 +581,7 @@ fn apply_state(store: &Store, root: &Path, target: &crate::store::Version) -> io
     let abs = root.join(&target.path);
     match &target.hash {
         Some(hash) => {
-            let bytes = store.read_blob(hash)?;
+            let bytes = store.read_content(hash)?;
             if let Some(parent) = abs.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -636,7 +669,7 @@ pub fn restore_version(store: &mut Store, version_id: i64) -> io::Result<String>
 
     match &target.hash {
         Some(hash) => {
-            let bytes = store.read_blob(hash)?;
+            let bytes = store.read_content(hash)?;
             if let Some(parent) = abs.parent() {
                 fs::create_dir_all(parent)?;
             }

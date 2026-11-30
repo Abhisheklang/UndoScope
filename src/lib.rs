@@ -1,5 +1,7 @@
 pub mod capture;
+pub mod chunk;
 pub mod diff;
+pub mod machine;
 pub mod prose;
 pub mod semantic;
 pub mod store;
