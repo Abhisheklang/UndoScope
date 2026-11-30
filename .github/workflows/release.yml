@@ -87,11 +87,16 @@ jobs:
           body: |
             UndoScope ${{ github.ref_name }}: local file history that names what changed.
 
-            This release adds the periodic watcher sweep (changes whose
-            filesystem events were lost are picked up on a 30 second
-            interval), and the first verified Windows and macOS builds:
-            the full test suite and the semantic eval run on all three
-            platforms in CI.
+            This release adds chunk-level dedup (a small edit to a large
+            file stores only the chunks that changed; a 24 MiB file
+            edited 50 times is held in about 26 MB instead of 1.26 GB of
+            whole copies), whole-machine mode (one process watching the
+            folders in a config file, each with its own store, the web
+            UI switching between them), and an optional encrypted store
+            (contents encrypted at rest under a passphrase; the index is
+            not encrypted, and the README's honest limits say exactly
+            what that does and does not protect). Stores from v1 are
+            migrated in place on first open.
 
             Binaries: Linux x86_64, Windows x86_64, macOS arm64 and
             macOS x86_64. They are unsigned; on macOS, right-click and

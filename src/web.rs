@@ -5,7 +5,7 @@ use crate::store::Store;
 use crate::timefmt::{fmt_ts, human_bytes};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::thread;
 
 // The web UI is served by the daemon itself, from the binary, with no
@@ -13,28 +13,48 @@ use std::thread;
 // rendered here. The HTTP layer is a small hand-rolled one on std::net.
 // This tool has exactly one user, on the same machine, so the server
 // binds to 127.0.0.1 only and keeps no sessions and no state of its own;
-// everything lives in the store it opens per request.
+// everything lives in the stores it opens per request.
+//
+// One server can front several stores (whole-machine mode). The store
+// a page talks about is picked by the `s` query parameter, an index
+// into the list the server was started with, and every link and form
+// carries it along. With one store the parameter never appears.
 
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024;
 
-pub fn serve(store_dir: &Path, port: u16) -> io::Result<()> {
-    let store = Store::open(store_dir, false)?;
-    let root = store.root().unwrap_or_else(|_| PathBuf::from("(unknown)"));
-    drop(store);
+// One store the server fronts: where it lives, the key if it is an
+// encrypted store unlocked at startup, and the label the switcher
+// shows (the watched folder's path).
+pub struct StoreSpot {
+    pub dir: PathBuf,
+    pub key: Option<[u8; 32]>,
+    pub label: String,
+}
+
+pub fn serve(spots: Vec<StoreSpot>, port: u16) -> io::Result<()> {
+    if spots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the web UI needs at least one store",
+        ));
+    }
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    println!(
-        "undoscope: web UI at http://127.0.0.1:{port}/ (folder {}, store {})",
-        root.display(),
-        store_dir.display()
-    );
+    for spot in &spots {
+        println!(
+            "undoscope: web UI at http://127.0.0.1:{port}/ (folder {}, store {})",
+            spot.label,
+            spot.dir.display()
+        );
+    }
     println!("undoscope: listening on localhost only. Ctrl-C to stop");
+    let spots = std::sync::Arc::new(spots);
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
-                let dir = store_dir.to_path_buf();
+                let spots = spots.clone();
                 thread::spawn(move || {
-                    let _ = handle(s, &dir);
+                    let _ = handle(s, &spots);
                 });
             }
             Err(e) => eprintln!("undoscope: accept failed: {e}"),
@@ -50,12 +70,12 @@ struct Request {
     form: Vec<(String, String)>,
 }
 
-fn handle(mut stream: TcpStream, store_dir: &Path) -> io::Result<()> {
+fn handle(mut stream: TcpStream, spots: &[StoreSpot]) -> io::Result<()> {
     let req = match read_request(&mut stream)? {
         Some(r) => r,
         None => return Ok(()),
     };
-    let (status, body, ctype) = match route(&req, store_dir) {
+    let (status, body, ctype) = match route(&req, spots) {
         Ok((body, ctype)) => (200, body, ctype),
         Err((code, msg)) => (code, error_page(code, &msg), "text/html; charset=utf-8".to_string()),
     };
@@ -206,19 +226,45 @@ fn bad(msg: &str) -> Reply {
     Err((400, msg.to_string()))
 }
 
-fn route(req: &Request, store_dir: &Path) -> Reply {
+// The URL a link or form should use for `url` while store `sel` is
+// selected. Store 0 is the default and keeps the plain URL, so a
+// single-store server produces exactly the URLs it always did.
+fn with_sel(sel: usize, url: &str) -> String {
+    if sel == 0 {
+        return url.to_string();
+    }
+    let (base, frag) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let joined = if base.contains('?') {
+        format!("{base}&s={sel}")
+    } else {
+        format!("{base}?s={sel}")
+    };
+    match frag {
+        Some(f) => format!("{joined}#{f}"),
+        None => joined,
+    }
+}
+
+fn route(req: &Request, spots: &[StoreSpot]) -> Reply {
+    let sel = get(&req.query, "s")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&i| i < spots.len())
+        .unwrap_or(0);
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/style.css") => Ok((CSS.to_string(), "text/css; charset=utf-8".to_string())),
-        ("GET", "/") => home(req, store_dir),
-        ("GET", "/timeline") => timeline(req, store_dir),
-        ("GET", "/search") => search_page(req, store_dir),
-        ("GET", "/file") => file_page(req, store_dir),
-        ("GET", "/version") => version_page(req, store_dir),
-        ("GET", "/rewind") => rewind_form(req, store_dir),
-        ("POST", "/restore") => do_restore(req, store_dir),
-        ("POST", "/rewind") => do_rewind(req, store_dir),
-        ("POST", "/prune") => do_prune(req, store_dir),
-        ("POST", "/pause") => do_pause(req, store_dir),
+        ("GET", "/") => home(req, spots, sel),
+        ("GET", "/timeline") => timeline(req, spots, sel),
+        ("GET", "/search") => search_page(req, spots, sel),
+        ("GET", "/file") => file_page(req, spots, sel),
+        ("GET", "/version") => version_page(req, spots, sel),
+        ("GET", "/rewind") => rewind_form(req, spots, sel),
+        ("POST", "/restore") => do_restore(req, spots, sel),
+        ("POST", "/rewind") => do_rewind(req, spots, sel),
+        ("POST", "/prune") => do_prune(req, spots, sel),
+        ("POST", "/pause") => do_pause(req, spots, sel),
         _ => Err((404, "no such page".to_string())),
     }
 }
@@ -226,26 +272,50 @@ fn route(req: &Request, store_dir: &Path) -> Reply {
 // The page frame every view shares: header with the folder path and the
 // main links, an optional notice line, then the view itself. The theme
 // script runs in the head so a stored choice is applied before paint.
-fn page(store: &Store, title: &str, notice: Option<&str>, body: &str) -> String {
+// When the server fronts several stores, a switcher row under the
+// header lists every watched folder; the current one is marked.
+fn page(spots: &[StoreSpot], sel: usize, store: &Store, title: &str, notice: Option<&str>, body: &str) -> String {
     let root = store
         .root()
         .map(|r| r.display().to_string())
         .unwrap_or_else(|_| "(unknown folder)".to_string());
     let paused = store.is_paused();
     let pause_btn = if paused {
-        "<form method=\"post\" action=\"/pause\"><input type=\"hidden\" name=\"to\" value=\"0\"><button type=\"submit\">Resume capture</button></form>"
+        format!("<form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"to\" value=\"0\"><button type=\"submit\">Resume capture</button></form>", with_sel(sel, "/pause"))
     } else {
-        "<form method=\"post\" action=\"/pause\"><input type=\"hidden\" name=\"to\" value=\"1\"><button type=\"submit\">Pause capture</button></form>"
+        format!("<form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"to\" value=\"1\"><button type=\"submit\">Pause capture</button></form>", with_sel(sel, "/pause"))
+    };
+    let switcher = if spots.len() > 1 {
+        let mut out = String::from("<div class=\"stores\"><div class=\"head-in\">");
+        for (i, spot) in spots.iter().enumerate() {
+            let class = if i == sel { " class=\"sel\"" } else { "" };
+            out.push_str(&format!(
+                "<a href=\"{}\"{class}>{}</a>",
+                esc(&with_sel(i, "/")),
+                esc(&spot.label)
+            ));
+        }
+        out.push_str("</div></div>");
+        out
+    } else {
+        String::new()
     };
     let notice_html = match notice {
         Some(m) if !m.is_empty() => format!("<p class=\"notice\">{}</p>", esc(m)),
         _ => String::new(),
     };
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{} - UndoScope</title>\n<link rel=\"stylesheet\" href=\"/style.css\">\n<script>try{{var t=localStorage.getItem('undoscope-theme');if(t)document.documentElement.dataset.theme=t;}}catch(e){{}}</script>\n</head>\n<body>\n<header>\n<div class=\"head-in\">\n<a class=\"brand\" href=\"/\">UndoScope</a>\n<span class=\"root\">{}</span>\n<nav>\n<a href=\"/\">Files</a>\n<a href=\"/timeline\">Timeline</a>\n<a href=\"/search\">Search</a>\n<a href=\"/rewind\">Rewind</a>\n<a href=\"/#retention\">Retention</a>\n</nav>\n{}\n<button type=\"button\" id=\"theme\">Theme</button>\n</div>\n</header>\n<main>\n{}\n{}\n</main>\n<script>document.getElementById('theme').addEventListener('click',function(){{var h=document.documentElement;var dark=h.dataset.theme==='dark'||(!h.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches);var next=dark?'light':'dark';h.dataset.theme=next;try{{localStorage.setItem('undoscope-theme',next);}}catch(e){{}}}});</script>\n</body>\n</html>",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{} - UndoScope</title>\n<link rel=\"stylesheet\" href=\"/style.css\">\n<script>try{{var t=localStorage.getItem('undoscope-theme');if(t)document.documentElement.dataset.theme=t;}}catch(e){{}}</script>\n</head>\n<body>\n<header>\n<div class=\"head-in\">\n<a class=\"brand\" href=\"{}\">UndoScope</a>\n<span class=\"root\">{}</span>\n<nav>\n<a href=\"{}\">Files</a>\n<a href=\"{}\">Timeline</a>\n<a href=\"{}\">Search</a>\n<a href=\"{}\">Rewind</a>\n<a href=\"{}\">Retention</a>\n</nav>\n{}\n<button type=\"button\" id=\"theme\">Theme</button>\n</div>\n{}\n</header>\n<main>\n{}\n{}\n</main>\n<script>document.getElementById('theme').addEventListener('click',function(){{var h=document.documentElement;var dark=h.dataset.theme==='dark'||(!h.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches);var next=dark?'light':'dark';h.dataset.theme=next;try{{localStorage.setItem('undoscope-theme',next);}}catch(e){{}}}});</script>\n</body>\n</html>",
         esc(title),
+        esc(&with_sel(sel, "/")),
         esc(&root),
+        esc(&with_sel(sel, "/")),
+        esc(&with_sel(sel, "/timeline")),
+        esc(&with_sel(sel, "/search")),
+        esc(&with_sel(sel, "/rewind")),
+        esc(&with_sel(sel, "/#retention")),
         pause_btn,
+        switcher,
         notice_html,
         body
     )
@@ -258,12 +328,20 @@ fn error_page(code: u16, msg: &str) -> String {
     )
 }
 
-fn open_ro(store_dir: &Path) -> Result<Store, (u16, String)> {
-    Store::open(store_dir, false).map_err(|e| (500, format!("cannot open the store: {e}")))
+fn open_spot(spot: &StoreSpot, create: bool) -> Result<Store, (u16, String)> {
+    let opened = match spot.key {
+        Some(key) => Store::open_keyed(&spot.dir, create, key),
+        None => Store::open(&spot.dir, create),
+    };
+    opened.map_err(|e| (500, format!("cannot open the store: {e}")))
 }
 
-fn open_rw(store_dir: &Path) -> Result<Store, (u16, String)> {
-    Store::open(store_dir, true).map_err(|e| (500, format!("cannot open the store: {e}")))
+fn open_ro(spot: &StoreSpot) -> Result<Store, (u16, String)> {
+    open_spot(spot, false)
+}
+
+fn open_rw(spot: &StoreSpot) -> Result<Store, (u16, String)> {
+    open_spot(spot, true)
 }
 
 fn events_html(store: &Store, version_id: i64) -> String {
@@ -318,6 +396,10 @@ header{border-bottom:1px solid var(--border)}
 .root{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;color:var(--muted)}
 nav{display:flex;gap:16px;margin-left:auto}
 nav a{color:var(--text)}
+.stores{border-top:1px solid var(--border)}
+.stores .head-in{padding-top:8px;padding-bottom:8px;gap:12px}
+.stores a{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;color:var(--muted)}
+.stores a.sel{color:var(--accent);font-weight:600}
 header form{margin:0}
 main{max-width:1080px;margin:0 auto;padding:24px}
 h1{font-size:20px;font-weight:600;margin:0 0 16px}
@@ -353,8 +435,8 @@ pre.diff .fold{color:var(--muted);text-align:center}
 .stats .n{font-size:20px;font-weight:600}
 ";
 
-fn home(req: &Request, store_dir: &Path) -> Reply {
-    let store = open_ro(store_dir)?;
+fn home(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let store = open_ro(&spots[sel])?;
     let stats = store.stats().map_err(|e| (500, e.to_string()))?;
     let files = store.file_summaries().map_err(|e| (500, e.to_string()))?;
     let paused = store.is_paused();
@@ -372,12 +454,12 @@ fn home(req: &Request, store_dir: &Path) -> Reply {
         "<div class=\"stats\">\
          <div><div class=\"n\">{}</div><div class=\"muted small\">files</div></div>\
          <div><div class=\"n\">{}</div><div class=\"muted small\">versions</div></div>\
-         <div><div class=\"n\">{}</div><div class=\"muted small\">unique blobs</div></div>\
+         <div><div class=\"n\">{}</div><div class=\"muted small\">unique chunks</div></div>\
          <div><div class=\"n\">{}</div><div class=\"muted small\">stored ({:.2}x dedup)</div></div>\
          </div>",
         stats.files,
         stats.versions,
-        stats.blobs,
+        stats.chunks,
         human_bytes(stats.stored_bytes),
         ratio
     ));
@@ -387,8 +469,8 @@ fn home(req: &Request, store_dir: &Path) -> Reply {
         body.push_str("<table><tr><th>Path</th><th>Latest change</th><th class=\"num\">Versions</th><th class=\"num\">Size</th></tr>");
         for f in &files {
             body.push_str(&format!(
-                "<tr><td class=\"mono\"><a href=\"/file?path={}\">{}</a></td><td>{} <span class=\"muted small\">{}</span></td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
-                url_encode(&f.path),
+                "<tr><td class=\"mono\"><a href=\"{}\">{}</a></td><td>{} <span class=\"muted small\">{}</span></td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                esc(&with_sel(sel, &format!("/file?path={}", url_encode(&f.path)))),
                 esc(&f.path),
                 esc(&f.latest_kind),
                 esc(&fmt_ts(f.latest_at)),
@@ -398,23 +480,24 @@ fn home(req: &Request, store_dir: &Path) -> Reply {
         }
         body.push_str("</table>");
     }
-    body.push_str(
+    body.push_str(&format!(
         "<h2 id=\"retention\">Retention</h2>\
-         <p class=\"muted\">Pruning removes old versions and the blobs only they used. \
+         <p class=\"muted\">Pruning removes old versions and the chunks only they used. \
          The latest version of every file is always kept, whatever the rules say. \
          Leave a field empty to switch that rule off.</p>\
-         <form method=\"post\" action=\"/prune\">\
+         <form method=\"post\" action=\"{}\">\
          <label for=\"days\">Remove versions older than (days)</label>\
          <input id=\"days\" name=\"days\" type=\"number\" min=\"0\" step=\"1\">\
          <label for=\"maxmb\">Keep the store under (MB)</label>\
          <input id=\"maxmb\" name=\"maxmb\" type=\"number\" min=\"0\" step=\"1\">\
          <p><button type=\"submit\" class=\"danger\">Prune</button></p></form>",
-    );
-    html(page(&store, "Files", get(&req.query, "msg"), &body))
+        esc(&with_sel(sel, "/prune"))
+    ));
+    html(page(spots, sel, &store, "Files", get(&req.query, "msg"), &body))
 }
 
-fn timeline(req: &Request, store_dir: &Path) -> Reply {
-    let store = open_ro(store_dir)?;
+fn timeline(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let store = open_ro(&spots[sel])?;
     let versions = store
         .recent_versions(None, 100)
         .map_err(|e| (500, e.to_string()))?;
@@ -428,17 +511,17 @@ fn timeline(req: &Request, store_dir: &Path) -> Reply {
             _ => String::new(),
         };
         body.push_str(&format!(
-            "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><span class=\"kind\">{}</span><a class=\"mono\" href=\"/version?id={}\">{}</a><span class=\"muted\">{}</span>{}</div>{}</div>",
+            "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><span class=\"kind\">{}</span><a class=\"mono\" href=\"{}\">{}</a><span class=\"muted\">{}</span>{}</div>{}</div>",
             esc(&fmt_ts(v.captured_at)),
             esc(&v.kind),
-            v.id,
+            esc(&with_sel(sel, &format!("/version?id={}", v.id))),
             esc(&v.path),
             human_bytes(v.size),
             counts,
             events_html(&store, v.id)
         ));
     }
-    html(page(&store, "Timeline", get(&req.query, "msg"), &body))
+    html(page(spots, sel, &store, "Timeline", get(&req.query, "msg"), &body))
 }
 
 // The event kinds the search form offers. The store accepts any kind
@@ -465,8 +548,8 @@ const SEARCH_KINDS: &[&str] = &[
     "paragraph-moved",
 ];
 
-fn search_page(req: &Request, store_dir: &Path) -> Reply {
-    let store = open_ro(store_dir)?;
+fn search_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let store = open_ro(&spots[sel])?;
     let q = get(&req.query, "q").unwrap_or("");
     let kind = get(&req.query, "kind").unwrap_or("");
     let mut options = String::from("<option value=\"\">any kind</option>");
@@ -474,11 +557,18 @@ fn search_page(req: &Request, store_dir: &Path) -> Reply {
         let selected = if *k == kind { " selected" } else { "" };
         options.push_str(&format!("<option value=\"{k}\"{selected}>{k}</option>"));
     }
+    // A GET form replaces the action's query string with its own
+    // fields, so the store selection rides along as a hidden field.
+    let sel_field = if sel > 0 {
+        format!("<input type=\"hidden\" name=\"s\" value=\"{sel}\">")
+    } else {
+        String::new()
+    };
     let mut body = format!(
         "<h1>Search the history</h1>\
          <p class=\"muted\">The text matches event subjects and details, and the content of recorded versions. \
          The kind filter lists events of one kind, with or without a text.</p>\
-         <form method=\"get\" action=\"/search\">\
+         <form method=\"get\" action=\"/search\">{sel_field}\
          <label for=\"q\">Text</label>\
          <input id=\"q\" name=\"q\" type=\"text\" value=\"{}\">\
          <label for=\"kind\">Event kind</label>\
@@ -498,9 +588,9 @@ fn search_page(req: &Request, store_dir: &Path) -> Reply {
         }
         for hit in &events {
             body.push_str(&format!(
-                "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><a class=\"mono\" href=\"/version?id={}\">{}</a><span class=\"muted\">version #{}</span></div><ul class=\"events\"><li>{}</li></ul></div>",
+                "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><a class=\"mono\" href=\"{}\">{}</a><span class=\"muted\">version #{}</span></div><ul class=\"events\"><li>{}</li></ul></div>",
                 esc(&fmt_ts(hit.captured_at)),
-                hit.version_id,
+                esc(&with_sel(sel, &format!("/version?id={}", hit.version_id))),
                 esc(&hit.path),
                 hit.version_id,
                 esc(&semantic::sentence(&hit.event))
@@ -516,9 +606,9 @@ fn search_page(req: &Request, store_dir: &Path) -> Reply {
             }
             for hit in &content {
                 body.push_str(&format!(
-                    "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><a class=\"mono\" href=\"/version?id={}\">{}</a><span class=\"muted\">version #{}</span></div><p class=\"mono small\">{}</p></div>",
+                    "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><a class=\"mono\" href=\"{}\">{}</a><span class=\"muted\">version #{}</span></div><p class=\"mono small\">{}</p></div>",
                     esc(&fmt_ts(hit.captured_at)),
-                    hit.version_id,
+                    esc(&with_sel(sel, &format!("/version?id={}", hit.version_id))),
                     esc(&hit.path),
                     hit.version_id,
                     esc(&hit.snippet)
@@ -526,11 +616,11 @@ fn search_page(req: &Request, store_dir: &Path) -> Reply {
             }
         }
     }
-    html(page(&store, "Search", get(&req.query, "msg"), &body))
+    html(page(spots, sel, &store, "Search", get(&req.query, "msg"), &body))
 }
 
-fn file_page(req: &Request, store_dir: &Path) -> Reply {
-    let store = open_ro(store_dir)?;
+fn file_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let store = open_ro(&spots[sel])?;
     let path = get(&req.query, "path").unwrap_or("");
     if path.is_empty() {
         return bad("the file page needs a path");
@@ -542,20 +632,20 @@ fn file_page(req: &Request, store_dir: &Path) -> Reply {
     }
     for v in &versions {
         body.push_str(&format!(
-            "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><span class=\"kind\">{}</span><span class=\"muted\">version #{}</span><span class=\"muted\">{}</span><a href=\"/version?id={}\">View</a></div>{}</div>",
+            "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><span class=\"kind\">{}</span><span class=\"muted\">version #{}</span><span class=\"muted\">{}</span><a href=\"{}\">View</a></div>{}</div>",
             esc(&fmt_ts(v.captured_at)),
             esc(&v.kind),
             v.id,
             human_bytes(v.size),
-            v.id,
+            esc(&with_sel(sel, &format!("/version?id={}", v.id))),
             events_html(&store, v.id)
         ));
     }
-    html(page(&store, path, get(&req.query, "msg"), &body))
+    html(page(spots, sel, &store, path, get(&req.query, "msg"), &body))
 }
 
-fn version_page(req: &Request, store_dir: &Path) -> Reply {
-    let store = open_ro(store_dir)?;
+fn version_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let store = open_ro(&spots[sel])?;
     let id: i64 = get(&req.query, "id")
         .and_then(|s| s.parse().ok())
         .ok_or((400, "the version page needs a numeric id".to_string()))?;
@@ -584,8 +674,8 @@ fn version_page(req: &Request, store_dir: &Path) -> Reply {
     // The diff against the previous version, when both sides have text.
     match (&v.hash, prev.and_then(|p| p.hash.as_ref())) {
         (Some(new_h), Some(old_h)) => {
-            let old = store.read_blob(old_h).unwrap_or_default();
-            let new = store.read_blob(new_h).unwrap_or_default();
+            let old = store.read_content(old_h).unwrap_or_default();
+            let new = store.read_content(new_h).unwrap_or_default();
             if let Some(lines) = diff::unified(&old, &new) {
                 body.push_str("<h2>Diff against the previous version</h2><pre class=\"diff\">");
                 for line in lines {
@@ -614,7 +704,7 @@ fn version_page(req: &Request, store_dir: &Path) -> Reply {
     }
     match &v.hash {
         Some(h) => {
-            let bytes = store.read_blob(h).map_err(|e| (500, e.to_string()))?;
+            let bytes = store.read_content(h).map_err(|e| (500, e.to_string()))?;
             match std::str::from_utf8(&bytes) {
                 Ok(text) if bytes.len() <= 8 * 1024 * 1024 => {
                     body.push_str(&format!("<h2>Content</h2><pre>{}</pre>", esc(text)));
@@ -629,14 +719,15 @@ fn version_page(req: &Request, store_dir: &Path) -> Reply {
     }
     body.push_str(&format!(
         "<h2>Restore</h2><p>Restoring puts this file back to this version. The state it is in now is captured as a snapshot version first, so this restore can itself be undone.</p>\
-         <form method=\"post\" action=\"/restore\"><input type=\"hidden\" name=\"version\" value=\"{}\"><button type=\"submit\" class=\"primary\">Restore this version</button></form>",
+         <form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><button type=\"submit\" class=\"primary\">Restore this version</button></form>",
+        esc(&with_sel(sel, "/restore")),
         v.id
     ));
-    html(page(&store, &v.path, get(&req.query, "msg"), &body))
+    html(page(spots, sel, &store, &v.path, get(&req.query, "msg"), &body))
 }
 
-fn rewind_form(req: &Request, store_dir: &Path) -> Reply {
-    let store = open_ro(store_dir)?;
+fn rewind_form(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let store = open_ro(&spots[sel])?;
     let now = fmt_ts(crate::store::now_millis()).replace(' ', "T");
     let body = format!(
         "<h1>Rewind the folder</h1>\
@@ -645,12 +736,13 @@ fn rewind_form(req: &Request, store_dir: &Path) -> Reply {
          Files that were never recorded are left alone.</p>\
          <p>Before anything changes, the current state of every file is captured as a snapshot version, \
          and the result page names the moment to rewind to if you want this rewind undone.</p>\
-         <form method=\"post\" action=\"/rewind\">\
+         <form method=\"post\" action=\"{}\">\
          <label for=\"at\">Rewind to (UTC)</label>\
          <input id=\"at\" name=\"at\" type=\"datetime-local\" step=\"1\" value=\"{now}\">\
-         <p><button type=\"submit\" class=\"primary\">Rewind</button></p></form>"
+         <p><button type=\"submit\" class=\"primary\">Rewind</button></p></form>",
+        esc(&with_sel(sel, "/rewind"))
     );
-    html(page(&store, "Rewind", get(&req.query, "msg"), &body))
+    html(page(spots, sel, &store, "Rewind", get(&req.query, "msg"), &body))
 }
 
 fn redirect(to: &str) -> Reply {
@@ -663,8 +755,8 @@ fn redirect(to: &str) -> Reply {
     ))
 }
 
-fn do_restore(req: &Request, store_dir: &Path) -> Reply {
-    let mut store = open_rw(store_dir)?;
+fn do_restore(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let mut store = open_rw(&spots[sel])?;
     let id: i64 = get(&req.form, "version")
         .and_then(|s| s.parse().ok())
         .ok_or((400, "restore needs a version id".to_string()))?;
@@ -672,15 +764,18 @@ fn do_restore(req: &Request, store_dir: &Path) -> Reply {
         return Err((404, "no such version".to_string()));
     }
     let path = capture::restore_version(&mut store, id).map_err(|e| (500, e.to_string()))?;
-    redirect(&format!(
-        "/file?path={}&msg={}",
-        url_encode(&path),
-        url_encode(&format!("Restored {path} to version {id}. The state before the restore was captured as a snapshot."))
+    redirect(&with_sel(
+        sel,
+        &format!(
+            "/file?path={}&msg={}",
+            url_encode(&path),
+            url_encode(&format!("Restored {path} to version {id}. The state before the restore was captured as a snapshot."))
+        ),
     ))
 }
 
-fn do_rewind(req: &Request, store_dir: &Path) -> Reply {
-    let mut store = open_rw(store_dir)?;
+fn do_rewind(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let mut store = open_rw(&spots[sel])?;
     let at_raw = get(&req.form, "at").unwrap_or("");
     let at = parse_moment(at_raw).ok_or((400, "the rewind time could not be read".to_string()))?;
     let root = store.root().map_err(|e| (500, e.to_string()))?;
@@ -690,21 +785,23 @@ fn do_rewind(req: &Request, store_dir: &Path) -> Reply {
         "<h1>Rewound to {}</h1><p>{} files restored, {} removed, {} already there.</p>\
          <p>The state before this rewind was captured as snapshot versions. \
          Rewinding to just before this rewind began ({}) undoes it.</p>\
-         <form method=\"post\" action=\"/rewind\"><input type=\"hidden\" name=\"at\" value=\"{}\">\
+         <form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"at\" value=\"{}\">\
          <button type=\"submit\">Undo this rewind</button></form>\
-         <p><a href=\"/timeline\">See the timeline</a></p>",
+         <p><a href=\"{}\">See the timeline</a></p>",
         esc(&fmt_ts(at)),
         report.restored,
         report.removed,
         report.unchanged,
         esc(&fmt_ts(undo_at)),
-        undo_at
+        esc(&with_sel(sel, "/rewind")),
+        undo_at,
+        esc(&with_sel(sel, "/timeline"))
     );
-    html(page(&store, "Rewound", None, &body))
+    html(page(spots, sel, &store, "Rewound", None, &body))
 }
 
-fn do_prune(req: &Request, store_dir: &Path) -> Reply {
-    let mut store = open_rw(store_dir)?;
+fn do_prune(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let mut store = open_rw(&spots[sel])?;
     let days: Option<i64> = get(&req.form, "days")
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| s.parse().ok());
@@ -717,26 +814,32 @@ fn do_prune(req: &Request, store_dir: &Path) -> Reply {
     let older_than = days.map(|d| crate::store::now_millis() - d * 86_400_000);
     let cap = max_mb.map(|m| m * 1024 * 1024);
     let report = store.prune(older_than, cap).map_err(|e| (500, e.to_string()))?;
-    redirect(&format!(
-        "/?msg={}",
-        url_encode(&format!(
-            "Pruned {} versions and {} blobs, freeing {}.",
-            report.versions_removed,
-            report.blobs_removed,
-            human_bytes(report.bytes_freed)
-        ))
+    redirect(&with_sel(
+        sel,
+        &format!(
+            "/?msg={}",
+            url_encode(&format!(
+                "Pruned {} versions and {} chunks, freeing {}.",
+                report.versions_removed,
+                report.chunks_removed,
+                human_bytes(report.bytes_freed)
+            ))
+        ),
     ))
 }
 
-fn do_pause(req: &Request, store_dir: &Path) -> Reply {
-    let mut store = open_rw(store_dir)?;
+fn do_pause(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let mut store = open_rw(&spots[sel])?;
     let to = get(&req.form, "to").unwrap_or("0") == "1";
     store.set_paused(to).map_err(|e| (500, e.to_string()))?;
-    redirect(if to {
-        "/?msg=Capture%20paused"
-    } else {
-        "/?msg=Capture%20resumed"
-    })
+    redirect(&with_sel(
+        sel,
+        if to {
+            "/?msg=Capture%20paused"
+        } else {
+            "/?msg=Capture%20resumed"
+        },
+    ))
 }
 
 // Reads the moment a rewind form sends: either raw unix millis, or the

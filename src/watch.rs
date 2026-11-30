@@ -1,5 +1,6 @@
 use crate::capture::{
-    capture_path, cross_file_moves, rel_string, scan_tree, scan_tree_ids, sweep_tree, Outcome,
+    builtin_skip_dir, capture_path, cross_file_moves, rel_string, scan_tree, scan_tree_ids,
+    sweep_tree, Outcome,
 };
 use crate::store::Store;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -30,11 +31,24 @@ fn build_matcher(root: &Path) -> Gitignore {
     builder.build().unwrap_or_else(|_| Gitignore::empty())
 }
 
-fn is_skipped(store_dir: &Path, path: &Path) -> bool {
+// Paths are judged on the part below the root, so a root that itself
+// sits inside a folder named target or .cache stays watchable.
+fn is_skipped(root: &Path, store_dir: &Path, path: &Path) -> bool {
     if path.starts_with(store_dir) {
         return true;
     }
-    path.components().any(|c| c.as_os_str() == ".git")
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components()
+        .any(|c| c.as_os_str() == ".git" || builtin_skip_dir(c.as_os_str()))
+}
+
+// Where a folder's store lives when none is named: under
+// ~/.undoscope, keyed by a hash of the folder's path, so every folder
+// gets a store of its own and no two folders ever share one.
+pub fn default_store_for(root: &Path) -> PathBuf {
+    let key = blake3::hash(root.to_string_lossy().as_bytes()).to_hex();
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    home.join(".undoscope").join(&key[..12])
 }
 
 pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
@@ -106,7 +120,7 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
                     batch.extend(ids);
                 }
                 for path in &paths {
-                    if !path.exists() && !is_skipped(&store_dir, path) {
+                    if !path.exists() && !is_skipped(&root, &store_dir, path) {
                         if let Ok(Outcome::Deleted(id)) = capture_path(store, &root, path) {
                             batch.push(id);
                         }
@@ -123,7 +137,7 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
             // moved between files.
             let mut batch: Vec<i64> = Vec::new();
             for path in paths {
-                if is_skipped(&store_dir, &path) {
+                if is_skipped(&root, &store_dir, &path) {
                     continue;
                 }
                 let is_dir = false;

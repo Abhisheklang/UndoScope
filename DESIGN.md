@@ -58,6 +58,10 @@ token discipline; the family resemblance is on purpose.
 - The search page (added in v1.1) is the same system with no new
   parts: one text input, one select, the primary button, and results
   as version rows with the matching event or content line under each.
+- Whole-machine mode (v2.0) adds one row and no new parts: when the
+  server fronts several stores, a switcher row under the header lists
+  every watched folder in mono, the current one in the accent colour,
+  each a link. With one store the row does not exist.
 - Home is the file list: one row per file, path in mono, latest change
   in words, version count and size right aligned. Rows are links, not
   cards.

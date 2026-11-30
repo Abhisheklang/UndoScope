@@ -50,7 +50,7 @@ fn capture_restore_and_undo_the_restore() {
         .expect("restore should have taken a snapshot first");
     let snapshot_id = snapshot.id;
     assert_eq!(
-        store.read_blob(snapshot.hash.as_ref().unwrap()).unwrap(),
+        store.read_content(snapshot.hash.as_ref().unwrap()).unwrap(),
         b"second draft, quite different\n"
     );
 
@@ -76,7 +76,7 @@ fn identical_files_share_one_blob() {
     let s = store.stats().unwrap();
     assert_eq!(s.files, 2);
     assert_eq!(s.versions, 2);
-    assert_eq!(s.blobs, 1);
+    assert_eq!(s.chunks, 1);
     assert_eq!(s.raw_bytes, 2 * 27);
     assert_eq!(s.stored_bytes, 27);
 }
