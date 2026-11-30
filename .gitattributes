@@ -1,0 +1,3 @@
+# The eval corpus is scored byte for byte, so checkouts on every
+# platform must see the same line endings the blobs were stored with.
+* text=auto eol=lf
