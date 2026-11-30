@@ -22,6 +22,19 @@ const TICK: Duration = Duration::from_millis(100);
 // that have not changed, so running it this often is cheap.
 const SWEEP: Duration = Duration::from_secs(30);
 
+// A recorded path on its way to the terminal. A file name is data
+// the folder's owner did not necessarily choose (a checkout, an
+// archive, a shared drive can all plant one), and a name holding a
+// newline or an escape sequence would otherwise print as log lines
+// the watcher never wrote, or as control codes in the user's
+// terminal. Control characters print as the replacement character;
+// the name in the index is untouched.
+fn printable(rel: &str) -> String {
+    rel.chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
+}
+
 fn build_matcher(root: &Path) -> Gitignore {
     let mut builder = GitignoreBuilder::new(root);
     let gitignore = root.join(".gitignore");
@@ -148,17 +161,20 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
                     Ok(Outcome::Captured(id)) => {
                         batch.push(id);
                         if let Some(rel) = rel_string(&root, &path) {
-                            println!("captured {rel}");
+                            println!("captured {}", printable(&rel));
                         }
                     }
                     Ok(Outcome::Deleted(id)) => {
                         batch.push(id);
                         if let Some(rel) = rel_string(&root, &path) {
-                            println!("captured {rel} (deleted)");
+                            println!("captured {} (deleted)", printable(&rel));
                         }
                     }
                     Ok(Outcome::Unchanged) => {}
-                    Err(e) => eprintln!("undoscope: capture failed for {}: {e}", path.display()),
+                    Err(e) => eprintln!(
+                        "undoscope: capture failed for {}: {e}",
+                        printable(&path.display().to_string())
+                    ),
                 }
             }
             if let Err(e) = cross_file_moves(store, &batch) {
@@ -177,9 +193,9 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
                 Ok(changes) => {
                     for (rel, deleted) in &changes {
                         if *deleted {
-                            println!("captured {rel} (deleted)");
+                            println!("captured {} (deleted)", printable(rel));
                         } else {
-                            println!("captured {rel}");
+                            println!("captured {}", printable(rel));
                         }
                     }
                     if !changes.is_empty() {
@@ -192,5 +208,20 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
                 Err(e) => eprintln!("undoscope: sweep failed: {e}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printed_paths_cannot_forge_log_lines() {
+        // A planted file name with a newline in it printed, before
+        // this, as a second log line in the watcher's own words,
+        // and an escape sequence reached the terminal raw.
+        assert_eq!(printable("evil\ncaptured planted.txt (deleted)"), "evil\u{fffd}captured planted.txt (deleted)");
+        assert_eq!(printable("red\u{1b}[31mname.txt"), "red\u{fffd}[31mname.txt");
+        assert_eq!(printable("plain name.txt"), "plain name.txt");
     }
 }

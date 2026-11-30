@@ -166,8 +166,14 @@ fn compress(part: &[u8]) -> Vec<u8> {
 fn decompress(stored: &[u8]) -> io::Result<Vec<u8>> {
     use flate2::read::DeflateDecoder;
     use std::io::Read;
+    // A chunk this tool writes never holds more than the chunker's
+    // maximum of plain bytes, so the decode is capped there. A
+    // crafted payload that expands past the cap is damage, not
+    // data, and it is rejected without being allowed to fill
+    // memory on the way.
     let mut out = Vec::new();
     DeflateDecoder::new(stored)
+        .take(crate::chunk::MAX as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| {
             io::Error::new(
@@ -175,6 +181,12 @@ fn decompress(stored: &[u8]) -> io::Result<Vec<u8>> {
                 format!("a stored chunk did not decompress: {e}"),
             )
         })?;
+    if out.len() > crate::chunk::MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a stored chunk decompresses past the largest chunk this tool writes",
+        ));
+    }
     Ok(out)
 }
 
@@ -335,7 +347,8 @@ impl Store {
              -- which chunks each is made of, in order; chunks is the
              -- set of chunk files on disk, sized as they lie there.
              CREATE TABLE IF NOT EXISTS contents (
-                 hash TEXT PRIMARY KEY
+                 hash TEXT PRIMARY KEY,
+                 size INTEGER
              );
              CREATE TABLE IF NOT EXISTS chunks (
                  hash TEXT PRIMARY KEY,
@@ -376,6 +389,21 @@ impl Store {
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         if has_codec == 0 {
             conn.execute_batch("ALTER TABLE chunks ADD COLUMN codec INTEGER NOT NULL DEFAULT 0;")
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        }
+        // Contents gain their recorded length the same way. Rows a
+        // pre-size store already holds keep a NULL: their length was
+        // never written down, and the reader only holds a content to
+        // a size that is actually recorded for it.
+        let has_size: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('contents') WHERE name = 'size'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        if has_size == 0 {
+            conn.execute_batch("ALTER TABLE contents ADD COLUMN size INTEGER;")
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         }
         let mut store = Store {
@@ -586,10 +614,16 @@ impl Store {
             Some(key) => unseal(key, stored)?,
             None => stored.to_vec(),
         };
-        if codec == CODEC_DEFLATE {
-            decompress(&payload)
-        } else {
-            Ok(payload)
+        match codec {
+            CODEC_RAW => Ok(payload),
+            CODEC_DEFLATE => decompress(&payload),
+            // A marker this build does not know is damage, and it is
+            // reported as one. Guessing raw would hand the caller
+            // bytes that are not the content, with no sign of it.
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("a stored chunk carries a codec this build does not know: {codec}"),
+            )),
         }
     }
 
@@ -629,6 +663,13 @@ impl Store {
             .map(|n| n > 0)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         if known {
+            // A store from before sizes were recorded may hold this
+            // content with none. Being handed the bytes again is the
+            // moment to write the length down.
+            let _ = self.conn.execute(
+                "UPDATE contents SET size = ?2 WHERE hash = ?1 AND size IS NULL",
+                params![hash, bytes.len() as i64],
+            );
             return Ok(hash);
         }
         for (seq, part) in crate::chunk::split(bytes).iter().enumerate() {
@@ -680,8 +721,8 @@ impl Store {
         }
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO contents(hash) VALUES (?1)",
-                params![hash],
+                "INSERT OR IGNORE INTO contents(hash, size) VALUES (?1, ?2)",
+                params![hash, bytes.len() as i64],
             )
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         Ok(hash)
@@ -709,28 +750,61 @@ impl Store {
                 chunks.push(row.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?);
             }
         }
+        // The length put_content recorded for this content, when it
+        // recorded one. A content is held to it as it is reassembled:
+        // an index that lists a chunk over and over (or points the
+        // content at chunks that are not its own) reads back larger
+        // than the content ever was, and that is damage to report,
+        // not a bigger and bigger buffer to fill.
+        let recorded: Option<Option<i64>> = self
+            .conn
+            .query_row("SELECT size FROM contents WHERE hash = ?1", params![hash], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         if chunks.is_empty() {
-            let known: bool = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM contents WHERE hash = ?1",
-                    params![hash],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|n| n > 0)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-            if known {
-                return Ok(Vec::new());
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no content {hash} in this store"),
-            ));
+            return match recorded {
+                Some(Some(n)) if n > 0 => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "the index recorded {n} bytes for content {hash} but lists no chunks for it"
+                    ),
+                )),
+                Some(_) => Ok(Vec::new()),
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no content {hash} in this store"),
+                )),
+            };
         }
+        let cap = recorded.flatten();
         let mut out = Vec::new();
         for (chunk_hash, codec) in &chunks {
             let stored = fs::read(self.chunk_path(chunk_hash))?;
-            out.extend_from_slice(&self.decode_chunk(&stored, *codec)?);
+            let plain = self.decode_chunk(&stored, *codec)?;
+            if let Some(cap) = cap {
+                if out.len() as i64 + plain.len() as i64 > cap {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "content {hash} reads back past the {cap} bytes recorded for it"
+                        ),
+                    ));
+                }
+            }
+            out.extend_from_slice(&plain);
+        }
+        if let Some(cap) = cap {
+            if out.len() as i64 != cap {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "content {hash} reads back as {} bytes, the index recorded {cap}",
+                        out.len()
+                    ),
+                ));
+            }
         }
         Ok(out)
     }
