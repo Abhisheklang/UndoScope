@@ -1,0 +1,14 @@
+{
+  "language": "python",
+  "source": "pointgoblin/backend/app/events.py",
+  "expected": [
+    {
+      "kind": "import-changed",
+      "subject": "from typing import Any"
+    },
+    {
+      "kind": "import-changed",
+      "subject": "from typing import Any, Optional"
+    }
+  ]
+}

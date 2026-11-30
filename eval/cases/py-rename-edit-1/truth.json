@@ -1,0 +1,12 @@
+{
+  "language": "python",
+  "source": "pointgoblin/backend/app/events.py",
+  "expected": [
+    {
+      "kind": "function-renamed",
+      "subject": "Subscription::_put_bounded",
+      "to": "Subscription::_enqueue_bounded"
+    }
+  ],
+  "group": "rename-plus-edit"
+}

@@ -1,0 +1,13 @@
+/home/hatch/workspace/undoscope/app/eval/cases/ts-add-type/after.ts --- TypeScript
+ 10      headings: string;
+ 11      text: string;
+ 12    }
+    14 export interface CrawlStats {
+    15   pages: number;
+    16   errors: number;
+    17 }
+    18 
+    19 
+    20 export const USER_AGENT =
+    21   "QuarryBot/1.0 (from-scratch search engine; respects robots.txt)";
+

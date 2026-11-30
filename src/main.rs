@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use undoscope::capture;
+use undoscope::semantic;
 use undoscope::store::Store;
 use undoscope::timefmt::{fmt_ts, human_bytes};
 use undoscope::watch;
@@ -147,6 +148,16 @@ fn cmd_timeline(args: Args) -> io::Result<()> {
             hash,
             counts
         );
+        // Semantic events explain the version in words. A file-created
+        // or file-deleted event adds nothing the kind column does not
+        // already say, so those two stay in the index only.
+        let events = store.events_for_version(v.id)?;
+        for ev in events {
+            if ev.kind == "file-created" || ev.kind == "file-deleted" {
+                continue;
+            }
+            println!("       {}", semantic::sentence(&ev));
+        }
     }
     Ok(())
 }

@@ -1,0 +1,48 @@
+/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-fn/after.ts --- 1/4 --- TypeScript
+ 22    // its own directory base; a slash-less path whose last segment carries
+ 23    // no file extension is a directory served without its slash, so the
+ 24    // slash goes back on; a file path stays as-is and URL resolution drops
+ 25    // its last segment as usual.
+ 26    export function linkBase(rawUrl: string): string {
+    26 export function resolveLinkBase(rawUrl: string): string {
+    27   try {
+    28     const u = new URL(rawUrl);
+    29     if (u.pathname.endsWith("/")) return u.toString();
+    30     const last = u.pathname.slice(u.pathname.lastIndexOf("/") + 1);
+
+/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-fn/after.ts --- 2/4 --- TypeScript
+333    
+334      const seen = new Set<string>([seed]);
+335      // The raw (pre-normalisation) form of each queued URL, kept because
+336      // normalisation strips the trailing slash that relative-link
+337      // resolution needs (see linkBase). Dedupe and fetching always use the
+   337   // resolution needs (see resolveLinkBase). Dedupe and fetching always use the
+   338   // normalised form; the raw form is only the resolution base.
+   339   const rawForms = new Map<string, string>([[seed, source.seed]]);
+   340   // Final (post-redirect) URLs already stored in this crawl: two queued
+   341   // URLs can redirect to the same page, and only the first may count.
+
+/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-fn/after.ts --- 3/4 --- TypeScript
+405            const type = res.headers.get("content-type") ?? "";
+406            if (!type.includes("text/html")) return null;
+407            const body = await readBodyCapped(res, MAX_PAGE_BYTES);
+408            if (body === null) return null; // over the size cap
+409            return { body, finalUrl: current, baseUrl: linkBase(currentRaw) };
+   409         return { body, finalUrl: current, baseUrl: resolveLinkBase(currentRaw) };
+   410       }
+   411       return null;
+   412     }
+   413 
+
+/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-fn/after.ts --- 4/4 --- TypeScript
+434        }
+435        if (html === null) return;
+436    
+437        // Links resolve against the FINAL url after redirects, in its raw
+438        // directory form (baseUrl, from linkBase) — resolving "assert.html"
+   438     // directory form (baseUrl, from resolveLinkBase) — resolving "assert.html"
+   439     // against the normalised slash-less ".../api" would drop the last
+   440     // segment and leave the docs tree entirely (K2).
+   441     // Extraction is guarded: one malformed page must be skipped, never
+   442     // abort the whole crawl.
+

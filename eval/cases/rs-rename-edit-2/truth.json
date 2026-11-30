@@ -1,0 +1,12 @@
+{
+  "language": "rust",
+  "source": "undoscope/src/diff.rs",
+  "expected": [
+    {
+      "kind": "function-renamed",
+      "subject": "line_counts",
+      "to": "count_lines"
+    }
+  ],
+  "group": "rename-plus-edit"
+}

@@ -1,0 +1,10 @@
+{
+  "language": "rust",
+  "source": "undoscope/src/store.rs",
+  "expected": [
+    {
+      "kind": "function-added",
+      "subject": "Store::blob_count"
+    }
+  ]
+}

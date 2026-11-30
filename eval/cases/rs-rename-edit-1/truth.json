@@ -1,0 +1,12 @@
+{
+  "language": "rust",
+  "source": "undoscope/src/timefmt.rs",
+  "expected": [
+    {
+      "kind": "function-renamed",
+      "subject": "human_bytes",
+      "to": "format_bytes"
+    }
+  ],
+  "group": "rename-plus-edit"
+}

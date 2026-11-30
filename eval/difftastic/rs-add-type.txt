@@ -1,0 +1,12 @@
+/home/hatch/workspace/undoscope/app/eval/cases/rs-add-type/after.rs --- Rust
+ 4    // is not plausible text, so binary versions just show no counts at all
+ 5    // instead of garbage numbers.
+ 6    const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+    8 pub struct ByteSize {
+    9     pub bytes: i64,
+   10 }
+   11 
+   12 pub fn line_counts(old: &[u8], new: &[u8]) -> Option<(i64, i64)> {
+   13     if old.len() > MAX_TEXT_BYTES || new.len() > MAX_TEXT_BYTES {
+   14         return None;
+

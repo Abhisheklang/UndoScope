@@ -1,0 +1,54 @@
+/home/hatch/workspace/undoscope/app/eval/cases/ts-move-fn/after.ts --- 1/2 --- TypeScript
+ 37        return rawUrl;
+ 38      }
+ 39    }
+ 40    
+ 41    export function normalizeUrl(raw: string): string | null {
+ 42      try {
+ 43        const u = new URL(raw);
+ 44        if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+ 45        u.hash = "";
+ 46        u.hostname = u.hostname.toLowerCase();
+ 47        for (const key of [...u.searchParams.keys()]) {
+ 48          if (key.startsWith("utm_") || key === "ref" || key === "source") {
+ 49            u.searchParams.delete(key);
+ 50          }
+ 51        }
+ 52        let s = u.toString();
+ 53        if (s.endsWith("/") && u.pathname !== "/") s = s.slice(0, -1);
+ 54        return s;
+ 55      } catch {
+ 56        return null;
+ 57      }
+ 58    }
+    42 // Robots.txt evaluation: RFC 9309 section 2.2.1 group specificity - when
+    43 // a group names our own agent, that group's rules govern and the "*"
+    44 // group is ignored; the "*" group applies only when no group matches our
+
+/home/hatch/workspace/undoscope/app/eval/cases/ts-move-fn/after.ts --- 2/2 --- TypeScript
+ 88      }
+ 89      return out;
+ 90    }
+    74 export function normalizeUrl(raw: string): string | null {
+    75   try {
+    76     const u = new URL(raw);
+    77     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    78     u.hash = "";
+    79     u.hostname = u.hostname.toLowerCase();
+    80     for (const key of [...u.searchParams.keys()]) {
+    81       if (key.startsWith("utm_") || key === "ref" || key === "source") {
+    82         u.searchParams.delete(key);
+    83       }
+    84     }
+    85     let s = u.toString();
+    86     if (s.endsWith("/") && u.pathname !== "/") s = s.slice(0, -1);
+    87     return s;
+    88   } catch {
+    89     return null;
+    90   }
+    91 }
+    92 
+    93 function robotsPatternMatches(pattern: string, path: string): boolean {
+    94   let p = pattern;
+    95   let anchored = false;
+

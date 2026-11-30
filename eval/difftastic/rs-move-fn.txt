@@ -1,0 +1,39 @@
+/home/hatch/workspace/undoscope/app/eval/cases/rs-move-fn/after.rs --- 1/2 --- Rust
+    1 pub fn human_bytes(n: i64) -> String {
+    2     let n = n.max(0) as f64;
+    3     if n < 1024.0 {
+    4         format!("{} B", n as i64)
+    5     } else if n < 1024.0 * 1024.0 {
+    6         format!("{:.1} KB", n / 1024.0)
+    7     } else if n < 1024.0 * 1024.0 * 1024.0 {
+    8         format!("{:.1} MB", n / (1024.0 * 1024.0))
+    9     } else {
+   10         format!("{:.2} GB", n / (1024.0 * 1024.0 * 1024.0))
+   11     }
+   12 }
+   13 
+   14 // Timestamps are stored as unix millis. This renders them as UTC text
+   15 // without pulling in a date library for one format string.
+   16 
+
+/home/hatch/workspace/undoscope/app/eval/cases/rs-move-fn/after.rs --- 2/2 --- Rust
+30        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+31        (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+32    }
+33    
+34    pub fn human_bytes(n: i64) -> String {
+35        let n = n.max(0) as f64;
+36        if n < 1024.0 {
+37            format!("{} B", n as i64)
+38        } else if n < 1024.0 * 1024.0 {
+39            format!("{:.1} KB", n / 1024.0)
+40        } else if n < 1024.0 * 1024.0 * 1024.0 {
+41            format!("{:.1} MB", n / (1024.0 * 1024.0))
+42        } else {
+43            format!("{:.2} GB", n / (1024.0 * 1024.0 * 1024.0))
+44        }
+45    }
+   48 #[cfg(test)]
+   49 mod tests {
+   50     use super::*;
+

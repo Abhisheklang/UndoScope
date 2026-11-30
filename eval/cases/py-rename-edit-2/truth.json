@@ -1,0 +1,12 @@
+{
+  "language": "python",
+  "source": "pointgoblin/backend/app/events.py",
+  "expected": [
+    {
+      "kind": "function-renamed",
+      "subject": "Subscription::deliver",
+      "to": "Subscription::send"
+    }
+  ],
+  "group": "rename-plus-edit"
+}

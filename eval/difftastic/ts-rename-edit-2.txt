@@ -1,0 +1,45 @@
+/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-2/after.ts --- 1/2 --- TypeScript
+ 68    // URL pathname and search are serialised percent-encoded). Existing
+ 69    // percent escapes in the pattern are normalised to uppercase hex so a
+ 70    // pattern written as /caf%c3%a9/ and one written as /café/ both compare
+ 71    // equal against /caf%C3%A9/ (Q-ADV-4).
+ 72    function encodeRobotsPattern(pattern: string): string {
+ 73      let out = "";
+ 74      for (let i = 0; i < pattern.length; i++) {
+ 75        const ch = pattern.charAt(i);
+ 76        if (ch === "%" && /^[0-9a-fA-F]{2}$/.test(pattern.slice(i + 1, i + 3))) {
+ 77          out += "%" + pattern.slice(i + 1, i + 3).toUpperCase();
+    72 function encodePattern(pattern: string): string {
+    73   let out = "";
+    74   for (let i = 0; i < pattern.length; i++) {
+    75     const ch = pattern.charAt(i);
+    76     if (ch === "%" && /^[0-9a-fA-F]{2}$/.test(pattern.slice(i + 1, i + 3))) {
+    77       const hex = pattern.slice(i + 1, i + 3).toUpperCase();
+    78       out += "%" + hex;
+    79       i += 2;
+    80       continue;
+    81     }
+    82     if (ch.charCodeAt(0) > 0x7f) {
+
+/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-2/after.ts --- 2/2 --- TypeScript
+239        const target = u.pathname + u.search;
+240        let longestDisallow = -1;
+241        let longestAllow = -1;
+242        for (const d of this.disallow) {
+243          if (robotsPatternMatches(encodeRobotsPattern(d), target)) {
+244            longestDisallow = Math.max(longestDisallow, d.length);
+245          }
+246        }
+247        for (const a of this.allow) {
+248          if (robotsPatternMatches(encodeRobotsPattern(a), target)) {
+   244       if (robotsPatternMatches(encodePattern(d), target)) {
+   245         longestDisallow = Math.max(longestDisallow, d.length);
+   246       }
+   247     }
+   248     for (const a of this.allow) {
+   249       if (robotsPatternMatches(encodePattern(a), target)) {
+   250         longestAllow = Math.max(longestAllow, a.length);
+   251       }
+   252     }
+   253     if (longestDisallow < 0) return true;
+

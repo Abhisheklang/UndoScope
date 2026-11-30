@@ -1,0 +1,14 @@
+{
+  "language": "typescript",
+  "source": "quarry/src/crawler.ts",
+  "expected": [
+    {
+      "kind": "import-changed",
+      "subject": "import { extractPage } from \"./text.ts\";"
+    },
+    {
+      "kind": "import-changed",
+      "subject": "import { extractPage, cleanText } from \"./text.ts\";"
+    }
+  ]
+}

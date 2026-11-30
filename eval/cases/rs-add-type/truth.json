@@ -1,0 +1,10 @@
+{
+  "language": "rust",
+  "source": "undoscope/src/diff.rs",
+  "expected": [
+    {
+      "kind": "type-added",
+      "subject": "ByteSize"
+    }
+  ]
+}

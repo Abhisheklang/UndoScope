@@ -1,0 +1,46 @@
+/home/hatch/workspace/undoscope/app/eval/cases/ts-remove-fn/after.ts --- TypeScript
+ 88      }
+ 89      return out;
+ 90    }
+ 91    
+ 92    function robotsPatternMatches(pattern: string, path: string): boolean {
+ 93      let p = pattern;
+ 94      let anchored = false;
+ 95      if (p.endsWith("$")) {
+ 96        anchored = true;
+ 97        p = p.slice(0, -1);
+ 98      }
+ 99      // An unanchored pattern matches a prefix of the path, which is the
+100      // same as matching the whole path with an implicit trailing "*".
+101      if (!anchored) p += "*";
+102      // Hand-rolled wildcard match, not a RegExp: the pattern comes from a
+103      // remote robots.txt and can carry dozens of "*" wildcards, and the
+104      // equivalent regex backtracks exponentially on a long non-matching
+105      // path, hanging the crawl on one hostile or careless file. This
+106      // greedy matcher is polynomial: every retry advances the position
+107      // the most recent "*" has consumed up to.
+108      let pi = 0;
+109      let ti = 0;
+110      let starP = -1;
+111      let starT = -1;
+112      while (ti < path.length) {
+113        if (pi < p.length && p[pi] === "*") {
+114          starP = pi++;
+115          starT = ti;
+116        } else if (pi < p.length && p[pi] === path[ti]) {
+117          pi++;
+118          ti++;
+119        } else if (starP >= 0) {
+120          pi = starP + 1;
+121          ti = ++starT;
+122        } else {
+123          return false;
+124        }
+125      }
+126      while (pi < p.length && p[pi] === "*") pi++;
+127      return pi === p.length;
+128    }
+    93 export class Robots {
+    94   private disallow: string[] = [];
+    95   private allow: string[] = [];
+

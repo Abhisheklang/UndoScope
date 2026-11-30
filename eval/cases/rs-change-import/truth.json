@@ -1,0 +1,14 @@
+{
+  "language": "rust",
+  "source": "undoscope/src/diff.rs",
+  "expected": [
+    {
+      "kind": "import-changed",
+      "subject": "use similar::{ChangeTag, TextDiff};"
+    },
+    {
+      "kind": "import-changed",
+      "subject": "use similar::{Algorithm, ChangeTag, TextDiff};"
+    }
+  ]
+}

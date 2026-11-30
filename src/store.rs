@@ -1,3 +1,4 @@
+use crate::semantic::SemEvent;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::io;
@@ -71,7 +72,21 @@ impl Store {
                  lines_added INTEGER,
                  lines_removed INTEGER
              );
-             CREATE INDEX IF NOT EXISTS versions_file ON versions(file_id, id);",
+             CREATE INDEX IF NOT EXISTS versions_file ON versions(file_id, id);
+             -- v0.5: one row per semantic event attached to a version.
+             -- CREATE TABLE IF NOT EXISTS is the whole migration: a v0.1
+             -- store gains this table the first time it is opened, and
+             -- nothing already in it is touched.
+             CREATE TABLE IF NOT EXISTS events (
+                 id INTEGER PRIMARY KEY,
+                 version_id INTEGER NOT NULL REFERENCES versions(id),
+                 kind TEXT NOT NULL,
+                 subject TEXT NOT NULL,
+                 detail TEXT NOT NULL,
+                 confidence REAL,
+                 detected INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS events_version ON events(version_id);",
         )
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
         Ok(Store {
@@ -253,6 +268,77 @@ impl Store {
             out.push(row.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?);
         }
         Ok(out)
+    }
+
+    pub fn add_events(&self, version_id: i64, events: &[SemEvent]) -> io::Result<()> {
+        for ev in events {
+            self.conn
+                .execute(
+                    "INSERT INTO events(version_id, kind, subject, detail, confidence, detected)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        version_id,
+                        ev.kind,
+                        ev.subject,
+                        ev.detail,
+                        ev.confidence,
+                        if ev.detected { 1 } else { 0 },
+                    ],
+                )
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        }
+        Ok(())
+    }
+
+    pub fn events_for_version(&self, version_id: i64) -> io::Result<Vec<SemEvent>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT kind, subject, detail, confidence, detected
+                 FROM events WHERE version_id = ?1 ORDER BY id",
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        let rows = stmt
+            .query_map(params![version_id], |row| {
+                Ok(SemEvent {
+                    kind: row.get(0)?,
+                    subject: row.get(1)?,
+                    detail: row.get(2)?,
+                    confidence: row.get(3)?,
+                    detected: row.get::<_, i64>(4)? != 0,
+                })
+            })
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?);
+        }
+        Ok(out)
+    }
+
+    // The path of a file that was deleted while holding this exact content,
+    // if any. A new file with the same hash reads as a rename of it, which
+    // is a guess (content equality is the only evidence), so the caller
+    // labels it detected.
+    pub fn deleted_path_for_hash(
+        &self,
+        hash: &str,
+        exclude_path: &str,
+    ) -> io::Result<Option<String>> {
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT f.path FROM versions v JOIN files f ON f.id = v.file_id
+                 WHERE v.hash = ?1 AND f.path != ?2
+                 AND (SELECT v2.kind FROM versions v2 WHERE v2.file_id = f.id
+                      ORDER BY v2.id DESC LIMIT 1) = 'deleted'
+                 ORDER BY v.id DESC LIMIT 1",
+                params![hash, exclude_path],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        Ok(found)
     }
 
     pub fn stats(&self) -> io::Result<Stats> {
