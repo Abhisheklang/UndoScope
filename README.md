@@ -151,14 +151,21 @@ its own README:
 
 Three ways, in the order most people will want them:
 
-- Release binaries: the v1.2.3 release on GitHub carries one binary
-  per platform: Linux x86_64, Windows x86_64, macOS arm64 and macOS
-  x86_64. Download one, put it somewhere on your PATH, run it. The
-  binaries are unsigned, so macOS wants a right-click and Open the
-  first time, and Windows may show its SmartScreen prompt.
 - From source with cargo: `cargo install --git
   https://github.com/Abhisheklang/UndoScope --bin undoscope`, or
-  clone the repo and `cargo build --release`.
+  clone the repo and `cargo build --release`. This is the route
+  that works today.
+- Release binaries: a workflow builds one binary per platform
+  (Linux x86_64, Windows x86_64, macOS arm64 and macOS x86_64) on
+  every version tag and attaches them to a GitHub release. The v1.2
+  tags have not produced a published release yet: GitHub's macOS
+  arm64 runners spent release day cancelling queued jobs before a
+  runner was ever assigned, and the publish step waits for all four
+  binaries. The Linux and Windows binaries from those runs are on
+  the workflow run pages as artifacts, and the full story is in the
+  v1.2 gate notes below. When a release is published, note the
+  binaries are unsigned: macOS wants a right-click and Open the
+  first time, and Windows may show its SmartScreen prompt.
 - What is verified where: Linux is the development platform and is
   verified end to end by hand. Windows and macOS are verified by CI
   on real runners (GitHub Actions windows-latest and macos-latest):
@@ -249,6 +256,26 @@ exactly that.
 - Test suite: 53 tests, all passing: the 50 from v1.1 plus 3 sweep
   tests (a missed edit and a missed delete recovered, an unchanged
   tree recording nothing, a same-size edit still read and caught).
+- Release: tags v1.2.0, v1.2.1, v1.2.2 and v1.2.3 were cut, and the
+  release workflow builds the four platform binaries and publishes
+  them as a GitHub release. No release has been published yet. The
+  Linux and Windows builds succeeded in every release run, and the
+  macOS x86_64 build succeeded in the first one; every later macOS
+  job was cancelled in GitHub's queue with the annotation "The job
+  was not acquired by Runner of type hosted even after multiple
+  attempts", next to a notice about macOS arm64 capacity
+  constraints, and the publish step, which needs all four binaries,
+  never ran. The re-cuts were plumbing, not code: v1.2.1 because
+  this repo's API token cannot re-run a workflow run (403 on the
+  re-run and dispatch endpoints), v1.2.2 and v1.2.3 while the macOS
+  builds were reshaped from two jobs into one (one attempt used the
+  macos-14 label, which is not a supported configuration here; that
+  was my mistake and it is fixed). The workflow is armed: the next
+  tag cut once macOS runners are being assigned again publishes the
+  release with no further changes. The same cancellations hit the
+  CI macOS job on the later commits, so the macOS green above is
+  from the runs on the v1.2 code itself; Ubuntu and Windows have
+  been green on every commit.
 
 ### v1.1 (2026-11-30)
 
