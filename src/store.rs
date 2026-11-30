@@ -131,13 +131,28 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+// A content or chunk hash as this tool writes them: the lowercase
+// hex of a BLAKE3 digest, 64 characters. An index row holding
+// anything else was not written by this tool.
+fn is_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    // Works on the bytes, not the string. What this decodes (the key
+    // salt, the key check) comes out of the index, and slicing a
+    // string at an even byte offset panics when the text is not
+    // ASCII. Damaged text is a None here, never a crash.
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
         return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+    bytes
+        .chunks(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(text, 16).ok()
+        })
         .collect()
 }
 
@@ -392,6 +407,13 @@ impl Store {
             }
         }
         for hash in &rows {
+            // A row whose hash is not a hash was not written by v1:
+            // there is no blob file for it, and building a path from
+            // its first two characters panics on a short one and can
+            // climb out of blobs/ on a crafted one. Skip it.
+            if !is_hash(hash) {
+                continue;
+            }
             let path = self.dir.join("blobs").join(&hash[..2]).join(hash);
             if let Ok(bytes) = fs::read(&path) {
                 self.put_content(&bytes)?;
@@ -433,14 +455,26 @@ impl Store {
     }
 
     fn chunk_path(&self, chunk_hash: &str) -> PathBuf {
+        // The file name is the chunk's hash. A name that is not a
+        // hash can only have come from a damaged or crafted index;
+        // it is hashed itself, so it still lands inside chunks/ and
+        // names nothing real, instead of steering the path outside
+        // the store on reads and on prune's file deletions alike.
+        let fallback;
+        let effective = if is_hash(chunk_hash) {
+            chunk_hash
+        } else {
+            fallback = blake3::hash(chunk_hash.as_bytes()).to_hex().to_string();
+            &fallback
+        };
         // In an encrypted store the file name is a keyed hash of the
         // chunk hash, so a listing of the directory does not reveal
         // which chunks the store holds.
         let name = match &self.key {
-            Some(key) => blake3::keyed_hash(key, chunk_hash.as_bytes())
+            Some(key) => blake3::keyed_hash(key, effective.as_bytes())
                 .to_hex()
                 .to_string(),
-            None => chunk_hash.to_string(),
+            None => effective.to_string(),
         };
         self.dir.join("chunks").join(&name[..2]).join(name)
     }

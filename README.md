@@ -352,7 +352,11 @@ scores on every platform where the job runs.
   changed while it was off, but states that came and went in
   between are gone.
 - The web UI binds to localhost and has no authentication, because
-  it is meant for the machine the folder is on. Do not expose it.
+  it is meant for the machine the folder is on. It only answers
+  requests addressed to loopback host names, and it refuses posts
+  that arrive from another site's pages, so a page you happen to
+  visit can neither drive it nor read it through a domain name
+  pointed at your machine. Do not expose it.
 - Windows and macOS are verified by CI on GitHub's runners
   (release build, full test suite, eval), not by a long soak on
   physical machines. Watcher behaviour over weeks of real use on

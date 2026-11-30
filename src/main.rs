@@ -259,7 +259,14 @@ fn cmd_timeline(args: Args) -> io::Result<()> {
             (Some(a), Some(r)) => format!("  +{a} -{r}"),
             _ => String::new(),
         };
-        let hash = v.hash.as_deref().map(|h| &h[..8]).unwrap_or("deleted");
+        // The first eight characters of the hash, or the whole of a
+        // shorter one: a crafted index can hold a hash of any length,
+        // and slicing past its end would panic the listing.
+        let hash = v
+            .hash
+            .as_deref()
+            .map(|h| h.get(..8).unwrap_or(h))
+            .unwrap_or("deleted");
         println!(
             "#{:<5} {}  {:<9} {:<40} {:>9}  {}{}",
             v.id,

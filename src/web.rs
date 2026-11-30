@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::thread;
+use std::time::Duration;
 
 // The web UI is served by the daemon itself, from the binary, with no
 // build step and no assets on disk: the stylesheet and every page are
@@ -22,6 +23,10 @@ use std::thread;
 
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024;
+// A request that does not arrive within this window is not a browser
+// being slow; it is a connection being held open. Dropping it frees
+// the thread that serves it.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 // One store the server fronts: where it lives, the key if it is an
 // encrypted store unlocked at startup, and the label the switcher
@@ -68,9 +73,13 @@ struct Request {
     path: String,
     query: Vec<(String, String)>,
     form: Vec<(String, String)>,
+    host: Option<String>,
+    origin: Option<String>,
+    referer: Option<String>,
 }
 
 fn handle(mut stream: TcpStream, spots: &[StoreSpot]) -> io::Result<()> {
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let req = match read_request(&mut stream)? {
         Some(r) => r,
         None => return Ok(()),
@@ -111,10 +120,20 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let mut content_length = 0usize;
+    let mut host = None;
+    let mut origin = None;
+    let mut referer = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
             if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0).min(MAX_BODY);
+                content_length = value.parse().unwrap_or(0).min(MAX_BODY);
+            } else if name.trim().eq_ignore_ascii_case("host") {
+                host = Some(value.to_string());
+            } else if name.trim().eq_ignore_ascii_case("origin") {
+                origin = Some(value.to_string());
+            } else if name.trim().eq_ignore_ascii_case("referer") {
+                referer = Some(value.to_string());
             }
         }
     }
@@ -136,6 +155,9 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         path,
         query: parse_pairs(&query_str),
         form: parse_pairs(&String::from_utf8_lossy(&body)),
+        host,
+        origin,
+        referer,
     }))
 }
 
@@ -248,7 +270,61 @@ fn with_sel(sel: usize, url: &str) -> String {
     }
 }
 
+// Is this Host-style authority (a name, a name with a port, a
+// bracketed IPv6 with a port) a loopback one?
+fn loopback_authority(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    let host = if let Some(rest) = v.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        match v.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => v.as_str(),
+        }
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+// An Origin or Referer value: a URL whose authority must be
+// loopback. Anything unparseable is foreign, including the literal
+// "null" a sandboxed frame sends as its Origin.
+fn loopback_origin(value: &str) -> bool {
+    let Some((_, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    loopback_authority(authority)
+}
+
 fn route(req: &Request, spots: &[StoreSpot]) -> Reply {
+    // The UI has no accounts and no tokens by design, so its defence
+    // is that only this machine can talk to it, and binding to
+    // 127.0.0.1 is not the whole of that. A page on any site can POST
+    // a form to a loopback address without a preflight, and the
+    // server would act on it while the user is merely browsing. And
+    // a domain the user visits can be resolved to 127.0.0.1, after
+    // which the browser happily reads these pages for that domain's
+    // scripts. So: the Host must be a loopback name, which is what
+    // stops the rebinding, and a POST must carry a loopback Origin
+    // (or Referer, for a client that sends only that), which is what
+    // stops the form post. Local tools send neither header and are
+    // left alone; a browser always sends both.
+    if let Some(host) = &req.host {
+        if !loopback_authority(host) {
+            return Err((403, "this UI only answers to loopback hosts".to_string()));
+        }
+    }
+    if req.method == "POST" {
+        let source = req.origin.as_deref().or(req.referer.as_deref());
+        if let Some(source) = source {
+            if !loopback_origin(source) {
+                return Err((
+                    403,
+                    "this UI only takes posts from its own pages".to_string(),
+                ));
+            }
+        }
+    }
     let sel = get(&req.query, "s")
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&i| i < spots.len())
