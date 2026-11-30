@@ -15,6 +15,10 @@ reported as one move, on both files, not as a deletion and an unrelated
 addition. Anything it cannot name gets an honestly labelled line diff
 instead.
 
+![The timeline, with changes named as events](screenshots/timeline-light.png)
+
+The timeline: every version of a file, with the changes named.
+
 The store dedups at chunk level, so a small edit to a large file stores
 only the chunks that changed. One process can watch a whole machine's
 worth of folders at once, each with its own store, with the web UI
@@ -105,6 +109,10 @@ its own README:
   and the content, restore buttons, a folder rewind form, retention
   controls, and a pause button that stops capture without stopping
   the watcher.
+
+![The home page, file list and store stats](screenshots/home-light.png)
+
+The home page: the file list, store size and dedup ratio.
 - Content-addressed storage: each unique content is stored once, by
   its BLAKE3 hash, no matter how many files or versions share it.
   Contents are cut into chunks first (content-defined chunking,
@@ -141,6 +149,10 @@ its own README:
   and moves are similarity-based guesses, so they are labelled
   detected and carry a confidence; plain additions, removals and
   signature or body changes are not guesses and are stated flatly.
+
+![A version page with its diff and content](screenshots/version-light.png)
+
+A version page: what changed, the diff, and the content itself.
 - Prose events for Markdown and plain text files, in the same
   timeline and the same words: `renamed the heading `Setup` to
   `Setup steps``, `edited the paragraph ...`, `moved the section
@@ -157,6 +169,10 @@ its own README:
   on disk) and events that mention it, and `--kind` lists every
   event of one kind, so "show every rename in this folder" is one
   command. The web UI has the same search on its own page.
+
+![Search across the whole history](screenshots/search-light.png)
+
+Search finds versions and events across the whole history.
 - `restore` puts a file back to any recorded version. The current
   state is captured as a snapshot first, so a restore can itself be
   undone by restoring to that snapshot.
@@ -253,6 +269,10 @@ be read from the build machine (its pages return an empty body
 behind a bot check), so the system is grounded in Vercel's Geist
 documentation and GitHub's Primer principles, both read live, and
 DESIGN.md says exactly that.
+
+![The timeline in the dark theme](screenshots/timeline-dark.png)
+
+The same timeline in the dark theme.
 
 ## Checking the numbers
 
