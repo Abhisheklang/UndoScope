@@ -217,8 +217,8 @@ Three ways, in the order most people will want them:
   the release build, the full test suite and the semantic eval run
   there on every push. Windows was green for v2.0; the v2.0 macOS
   job never got a runner (the v2.0 gate notes have the run ids), so
-  macOS verification currently stands on the v1.2 runs of largely
-  the same platform code. That is not the same as a long soak on a
+  macOS verification currently stands on the v1.2 runs of mostly the
+  same platform code. That is not the same as a long soak on a
   physical machine, and the honest limits below say so.
 
 ## Usage
@@ -345,10 +345,10 @@ exactly that.
   64 tests, the eval). The macOS job in that run was cancelled by
   GitHub in the queue with zero steps executed: no macOS runner was
   ever assigned, the same capacity problem described under v1.2
-  below. The platform-specific code (the watcher, the sweep) is the
-  code that went green on macOS in v1.2's CI and is unchanged, but
-  that is an argument, not a result: for the v2.0 code itself,
-  macOS CI did not run.
+  below. The watcher and sweep carried over from the v1.2 code that
+  did go green on macOS, with small changes (the store path helper
+  moved, the skip check made root-aware), but that is an argument,
+  not a result: for the v2.0 code itself, macOS CI did not run.
 - Release: the v2.0.0 tag is cut and its workflow ran (run
   46426609807). The Linux and Windows binaries built; the macOS
   build job sat in the queue unassigned, and because the workflow
