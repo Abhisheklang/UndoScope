@@ -1,9 +1,9 @@
 use crate::diff;
 use crate::prose;
 use crate::semantic;
-use crate::store::{now_millis, Store};
-use ignore::WalkBuilder;
-use std::collections::HashSet;
+use crate::store::{FileSummary, now_millis, Store};
+use ignore::{Walk, WalkBuilder};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -398,14 +398,12 @@ pub fn scan_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
     Ok(count)
 }
 
-// The scan without the cross-file check, returning the captured
-// version ids, for callers that fold more captures into the same
-// window before checking (the watcher, after a directory burst, has
-// deletions of its own to add).
-pub fn scan_tree_ids(store: &mut Store, root: &Path) -> io::Result<(usize, Vec<i64>)> {
-    let store_dir = store.dir().to_path_buf();
-    let mut count = 0;
-    let walker = WalkBuilder::new(root)
+// The one tree walk every scan shares: .gitignore rules apply, the
+// .git folder and the store itself (if it sits inside the root) are
+// never entered.
+fn build_walker(root: &Path, store_dir: &Path) -> Walk {
+    let store_dir = store_dir.to_path_buf();
+    WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .git_ignore(true)
@@ -422,9 +420,18 @@ pub fn scan_tree_ids(store: &mut Store, root: &Path) -> io::Result<(usize, Vec<i
             }
             true
         })
-        .build();
+        .build()
+}
+
+// The scan without the cross-file check, returning the captured
+// version ids, for callers that fold more captures into the same
+// window before checking (the watcher, after a directory burst, has
+// deletions of its own to add).
+pub fn scan_tree_ids(store: &mut Store, root: &Path) -> io::Result<(usize, Vec<i64>)> {
+    let store_dir = store.dir().to_path_buf();
+    let mut count = 0;
     let mut batch: Vec<i64> = Vec::new();
-    for entry in walker {
+    for entry in build_walker(root, &store_dir) {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
@@ -437,6 +444,91 @@ pub fn scan_tree_ids(store: &mut Store, root: &Path) -> io::Result<(usize, Vec<i
         }
     }
     Ok((count, batch))
+}
+
+// Could this file have changed since its latest version was captured?
+// No, if the size still matches and the file's mtime is no newer than
+// the capture time: any write after the capture would have moved the
+// mtime past it. Tools that set an mtime backwards (cp -p, tar) can
+// defeat the check, which is why it only skips the read; the watcher
+// events remain the primary path and a full scan still reads
+// everything.
+fn unchanged_since(abs: &Path, latest: &FileSummary) -> bool {
+    let Ok(meta) = fs::metadata(abs) else {
+        return false;
+    };
+    if meta.len() as i64 != latest.latest_size {
+        return false;
+    }
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    let mtime_ms = mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(i64::MAX);
+    mtime_ms <= latest.latest_at
+}
+
+// The watcher's safety net. Filesystem events are the fast path, but
+// an event can be lost (a full OS queue, a read that failed while the
+// file was mid-write) and a lost event used to mean a lost version:
+// nothing ever looked at that path again. The sweep walks the tree on
+// an interval and records whatever the events missed, deletions
+// included. It stays cheap on a settled tree because unchanged files
+// are settled by stat alone and never read; only a file that fails
+// the check goes through the full capture path, which hashes the
+// content and decides for sure.
+pub fn sweep_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
+    let store_dir = store.dir().to_path_buf();
+    let latest: HashMap<String, FileSummary> = store
+        .file_summaries()?
+        .into_iter()
+        .map(|s| (s.path.clone(), s))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut batch: Vec<i64> = Vec::new();
+    let mut count = 0;
+    for entry in build_walker(root, &store_dir) {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let abs = entry.path();
+        let Some(rel) = rel_string(root, abs) else {
+            continue;
+        };
+        seen.insert(rel.clone());
+        if let Some(sum) = latest.get(&rel) {
+            if sum.latest_kind != "deleted" && unchanged_since(abs, sum) {
+                continue;
+            }
+        }
+        if let Outcome::Captured(id) = capture_path(store, root, abs)? {
+            count += 1;
+            batch.push(id);
+        }
+    }
+    // Files the index knows but the walk never met. If one is gone
+    // from disk, its deletion is recorded here; if it is still there
+    // (an ignore rule changed, say), it is left alone.
+    for path in latest.keys() {
+        if seen.contains(path) {
+            continue;
+        }
+        let abs = root.join(path);
+        if !abs.exists() {
+            if let Outcome::Deleted(id) = capture_path(store, root, &abs)? {
+                count += 1;
+                batch.push(id);
+            }
+        }
+    }
+    cross_file_moves(store, &batch)?;
+    Ok(count)
 }
 
 // What a folder rewind did, per file. started_at is the moment the

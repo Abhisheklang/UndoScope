@@ -1,5 +1,5 @@
 use crate::capture::{
-    capture_path, cross_file_moves, rel_string, scan_tree, scan_tree_ids, Outcome,
+    capture_path, cross_file_moves, rel_string, scan_tree, scan_tree_ids, sweep_tree, Outcome,
 };
 use crate::store::Store;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -15,6 +15,11 @@ use std::time::{Duration, Instant};
 // capturing each write would fill the timeline with half-written states.
 const QUIET: Duration = Duration::from_millis(300);
 const TICK: Duration = Duration::from_millis(100);
+// How often the watcher re-walks the tree on its own, looking for
+// changes the events missed. Half a minute keeps a dropped event from
+// staying dropped for long; the sweep itself is stat-only on files
+// that have not changed, so running it this often is cheap.
+const SWEEP: Duration = Duration::from_secs(30);
 
 fn build_matcher(root: &Path) -> Gitignore {
     let mut builder = GitignoreBuilder::new(root);
@@ -58,6 +63,7 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
 
     let mut pending: HashSet<PathBuf> = HashSet::new();
     let mut last_event = Instant::now();
+    let mut last_sweep = Instant::now();
 
     loop {
         match rx.recv_timeout(TICK) {
@@ -69,10 +75,11 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
             }
             Ok(Err(e)) => {
                 // The OS dropped events (queue overflow is the usual cause).
-                // A full rescan is the honest recovery: it is idempotent, so
+                // A full sweep is the honest recovery: it is idempotent, so
                 // whatever was missed gets picked up here.
                 eprintln!("undoscope: watcher reported an error ({e}), rescanning");
-                let _ = scan_tree(store, &root);
+                let _ = sweep_tree(store, &root);
+                last_sweep = Instant::now();
             }
             Err(_) => {}
         }
@@ -106,6 +113,9 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
                     }
                 }
                 let _ = cross_file_moves(store, &batch);
+                // The burst just paid for a full walk of the tree, so
+                // the periodic sweep's clock starts over from here.
+                last_sweep = Instant::now();
                 continue;
             }
             // One quiet period is one capture window: everything
@@ -139,6 +149,18 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
             }
             if let Err(e) = cross_file_moves(store, &batch) {
                 eprintln!("undoscope: cross-file move check failed: {e}");
+            }
+        }
+
+        // The periodic sweep. Events are the fast path; this is what
+        // recovers the paths whose events never arrived or whose one
+        // capture attempt failed at the wrong moment.
+        if last_sweep.elapsed() >= SWEEP {
+            last_sweep = Instant::now();
+            match sweep_tree(store, &root) {
+                Ok(0) => {}
+                Ok(n) => println!("undoscope: sweep picked up {n} change(s) the events missed"),
+                Err(e) => eprintln!("undoscope: sweep failed: {e}"),
             }
         }
     }
