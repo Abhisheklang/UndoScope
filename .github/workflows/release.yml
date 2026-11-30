@@ -27,14 +27,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             asset: undoscope-windows-x86_64.exe
             bin: undoscope.exe
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: undoscope-macos-arm64
-            bin: undoscope
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: undoscope-macos-x86_64
-            bin: undoscope
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -50,9 +42,39 @@ jobs:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
 
+  # Both macOS architectures build in one job on one runner. This
+  # used to be two jobs on macos-latest; on release day the macOS
+  # queue cancelled queued jobs three runs in a row before a runner
+  # was ever assigned, so the macOS builds now share a single
+  # macos-14 runner instead of asking the queue for two.
+  build-macos:
+    name: build (macOS, both architectures)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build arm64
+        run: cargo build --release --locked --target aarch64-apple-darwin
+      - name: Build x86_64
+        run: cargo build --release --locked --target x86_64-apple-darwin
+      - name: Stage the binaries
+        run: |
+          cp target/aarch64-apple-darwin/release/undoscope undoscope-macos-arm64
+          cp target/x86_64-apple-darwin/release/undoscope undoscope-macos-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: undoscope-macos-arm64
+          path: undoscope-macos-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: undoscope-macos-x86_64
+          path: undoscope-macos-x86_64
+
   release:
     name: publish the release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
