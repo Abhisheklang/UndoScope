@@ -1,0 +1,14 @@
+{
+  "language": "python",
+  "source": "pointgoblin/backend/app/errors.py",
+  "expected": [
+    {
+      "kind": "type-removed",
+      "subject": "AppError"
+    },
+    {
+      "kind": "function-removed",
+      "subject": "AppError::__init__"
+    }
+  ]
+}

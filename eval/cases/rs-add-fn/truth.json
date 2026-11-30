@@ -1,0 +1,10 @@
+{
+  "language": "rust",
+  "source": "undoscope/src/timefmt.rs",
+  "expected": [
+    {
+      "kind": "function-added",
+      "subject": "days_since"
+    }
+  ]
+}

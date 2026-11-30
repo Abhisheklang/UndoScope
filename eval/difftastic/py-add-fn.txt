@@ -1,0 +1,12 @@
+/home/hatch/workspace/undoscope/app/eval/cases/py-add-fn/after.py --- Python
+ 26        clients; a truncated hash is stable for list rendering but reveals
+ 27        nothing about the underlying identity.
+ 28        """
+ 29        return hashlib.sha256(key.encode()).hexdigest()[:16]
+    30 def channel_key(room_code: str) -> str:
+    31     return f"room:{room_code}"
+    32 
+    33 
+    34 class Subscription:
+    35     """A bounded queue that receives messages for one room channel.
+

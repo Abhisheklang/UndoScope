@@ -1,0 +1,10 @@
+/home/hatch/workspace/undoscope/app/eval/cases/py-body-change/after.py --- Python
+ 25        The internal key is a user ID or guest subject and must never reach
+ 26        clients; a truncated hash is stable for list rendering but reveals
+ 27        nothing about the underlying identity.
+ 28        """
+ 29        return hashlib.sha256(key.encode()).hexdigest()[:16]
+    29     return hashlib.sha256(key.encode()).hexdigest()[:12]
+    32 class Subscription:
+    33     """A bounded queue that receives messages for one room channel.
+

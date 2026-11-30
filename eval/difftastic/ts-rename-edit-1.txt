@@ -1,0 +1,60 @@
+/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-1/after.ts --- 1/4 --- TypeScript
+ 37        return rawUrl;
+ 38      }
+ 39    }
+ 40    
+ 41    export function normalizeUrl(raw: string): string | null {
+ 42      try {
+ 43        const u = new URL(raw);
+ 44        if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+ 45        u.hash = "";
+ 46        u.hostname = u.hostname.toLowerCase();
+    41 export function normaliseUrl(raw: string): string | null {
+    42   try {
+    43     const u = new URL(raw);
+    44     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    45     u.hash = "";
+    46     u.hostname = u.hostname.toLowerCase().replace(/^www\./, "");
+    47     for (const key of [...u.searchParams.keys()]) {
+    48       if (key.startsWith("utm_") || key === "ref" || key === "source") {
+    49         u.searchParams.delete(key);
+    50       }
+
+/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-1/after.ts --- 2/4 --- TypeScript
+325      opts: { delayMs?: number; concurrency?: number } = {},
+326    ): Promise<number> {
+327      const delayMs = opts.delayMs ?? 200;
+328      const concurrency = opts.concurrency ?? 2;
+329      const seed = normalizeUrl(source.seed);
+   329   const seed = normaliseUrl(source.seed);
+   330   if (!seed) throw new Error(`bad seed URL: ${source.seed}`);
+   331   const origin = new URL(seed).origin;
+   332   const robots = await Robots.load(origin);
+   333 
+
+/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-1/after.ts --- 3/4 --- TypeScript
+392                nextRaw = new URL(location, currentRaw).toString();
+393              } catch {
+394                return null;
+395              }
+396              const next = normalizeUrl(nextRaw);
+397              // normalizeUrl already restricts to http/https; the target must
+   396           const next = normaliseUrl(nextRaw);
+   397           // normaliseUrl already restricts to http/https; the target must
+   398           // also still live under the allowed prefix.
+   399           if (!next || !withinAllowedPrefix(next, source.allowedPrefix)) return null;
+   400           current = next;
+   401           currentRaw = nextRaw;
+
+/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-1/after.ts --- 4/4 --- TypeScript
+469          // Bound queue and seen growth to the budget: once maxPages distinct
+470          // URLs are known, no further links are enqueued, because the
+471          // attempts budget could never fetch them anyway.
+472          if (seen.size >= source.maxPages) break;
+473          const n = normalizeUrl(link);
+   473       const n = normaliseUrl(link);
+   474       if (!n || seen.has(n)) continue;
+   475       if (!withinAllowedPrefix(n, source.allowedPrefix)) continue;
+   476       if (SKIP_EXT.test(new URL(n).pathname)) continue;
+   477       seen.add(n);
+

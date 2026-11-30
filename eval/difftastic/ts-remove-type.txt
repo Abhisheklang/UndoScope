@@ -1,0 +1,15 @@
+/home/hatch/workspace/undoscope/app/eval/cases/ts-remove-type/after.ts --- TypeScript
+303      const rest = url.slice(prefix.length);
+304      return rest === "" || rest.startsWith("/") || rest.startsWith("?");
+305    }
+306    
+307    export interface Source {
+308      name: string;
+309      seed: string;
+310      allowedPrefix: string; // only URLs inside this prefix are followed
+311      maxPages: number;
+312    }
+   308 export interface CrawlHooks {
+   309   alreadyHave?: Set<string>; // URLs from a previous run to skip (resume)
+   310   onPage?: (page: CrawledPage) => void;
+

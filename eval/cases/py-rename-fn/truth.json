@@ -1,0 +1,11 @@
+{
+  "language": "python",
+  "source": "pointgoblin/backend/app/events.py",
+  "expected": [
+    {
+      "kind": "function-renamed",
+      "subject": "display_id",
+      "to": "public_id"
+    }
+  ]
+}

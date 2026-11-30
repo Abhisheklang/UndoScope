@@ -1,0 +1,14 @@
+/home/hatch/workspace/undoscope/app/eval/cases/rs-add-method/after.rs --- Rust
+ 98        pub fn dir(&self) -> &Path {
+ 99            &self.dir
+100        }
+   102     pub fn blob_count(&self) -> io::Result<i64> {
+   103         self.conn
+   104             .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
+   105             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+   106     }
+   107 
+   108     pub fn set_root(&mut self, root: &Path) -> io::Result<()> {
+   109         self.conn
+   110             .execute(
+

@@ -1,0 +1,16 @@
+/home/hatch/workspace/undoscope/app/eval/cases/py-remove-fn/after.py --- Python
+ 18    logger = logging.getLogger(__name__)
+ 19    settings = get_settings()
+ 20    
+ 21    
+ 22    def display_id(key: str) -> str:
+ 23        """Opaque per-participant display id derived from the internal key.
+ 24    
+ 25        The internal key is a user ID or guest subject and must never reach
+ 26        clients; a truncated hash is stable for list rendering but reveals
+ 27        nothing about the underlying identity.
+ 28        """
+ 29        return hashlib.sha256(key.encode()).hexdigest()[:16]
+    23 class Subscription:
+    24     """A bounded queue that receives messages for one room channel.
+

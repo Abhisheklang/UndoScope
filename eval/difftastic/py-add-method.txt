@@ -1,0 +1,15 @@
+/home/hatch/workspace/undoscope/app/eval/cases/py-add-method/after.py --- Python
+ 75                self._put_bounded(message)
+ 76            else:
+ 77                self.loop.call_soon_threadsafe(self._put_bounded, message)
+    79     def flush(self) -> None:
+    80         while not self.queue.empty():
+    81             try:
+    82                 self.queue.get_nowait()
+    83             except asyncio.QueueEmpty:
+    84                 break
+    85 
+    86 class EventBus:
+    87     """Interface shared by the Redis and in memory implementations."""
+    88 
+

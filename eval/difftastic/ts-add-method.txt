@@ -1,0 +1,12 @@
+/home/hatch/workspace/undoscope/app/eval/cases/ts-add-method/after.ts --- TypeScript
+253        // Longest matching pattern wins; on a tie the Allow rule wins.
+254        return longestAllow >= longestDisallow;
+255      }
+   257   ruleCount(): number {
+   258     return this.disallow.length + this.allow.length;
+   259   }
+   260 }
+   261 
+   262 // Hard byte caps, enforced while streaming so an oversized body is aborted
+   263 // instead of fully buffered in memory first.
+
