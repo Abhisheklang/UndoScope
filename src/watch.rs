@@ -1,0 +1,119 @@
+use crate::capture::{capture_path, rel_string, scan_tree, Outcome};
+use crate::store::Store;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+// How long the folder has to go quiet before a burst of saves is captured.
+// Editors often write a file several times in a few hundred milliseconds;
+// capturing each write would fill the timeline with half-written states.
+const QUIET: Duration = Duration::from_millis(300);
+const TICK: Duration = Duration::from_millis(100);
+
+fn build_matcher(root: &Path) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(root);
+    let gitignore = root.join(".gitignore");
+    if gitignore.exists() {
+        let _ = builder.add(gitignore);
+    }
+    builder.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+fn is_skipped(store_dir: &Path, path: &Path) -> bool {
+    if path.starts_with(store_dir) {
+        return true;
+    }
+    path.components().any(|c| c.as_os_str() == ".git")
+}
+
+pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
+    let root = root.canonicalize()?;
+    store.set_root(&root)?;
+    let matcher = build_matcher(&root);
+    let store_dir = store.dir().canonicalize().unwrap_or_else(|_| store.dir().to_path_buf());
+
+    let scanned = scan_tree(store, &root)?;
+    println!(
+        "undoscope: watching {} ({} files captured in the initial scan)",
+        root.display(),
+        scanned
+    );
+    println!("undoscope: store at {}", store_dir.display());
+    println!("undoscope: Ctrl-C to stop");
+
+    let (tx, rx) = channel();
+    let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res| {
+        let _ = tx.send(res);
+    })
+    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    watcher
+        .watch(&root, RecursiveMode::Recursive)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
+    let mut pending: HashSet<PathBuf> = HashSet::new();
+    let mut last_event = Instant::now();
+
+    loop {
+        match rx.recv_timeout(TICK) {
+            Ok(Ok(event)) => {
+                for path in event.paths {
+                    pending.insert(path);
+                }
+                last_event = Instant::now();
+            }
+            Ok(Err(e)) => {
+                // The OS dropped events (queue overflow is the usual cause).
+                // A full rescan is the honest recovery: it is idempotent, so
+                // whatever was missed gets picked up here.
+                eprintln!("undoscope: watcher reported an error ({e}), rescanning");
+                let _ = scan_tree(store, &root);
+            }
+            Err(_) => {}
+        }
+
+        if !pending.is_empty() && last_event.elapsed() >= QUIET {
+            let mut paths: Vec<PathBuf> = pending.drain().collect();
+            paths.sort();
+            // A directory appearing in a burst can hold files whose events
+            // raced the new watch on that folder. One full sweep covers all
+            // of them; per-file handling then only needs the deletions,
+            // which a tree walk cannot see.
+            if paths.iter().any(|p| p.is_dir()) {
+                let _ = scan_tree(store, &root);
+                for path in &paths {
+                    if !path.exists() && !is_skipped(&store_dir, path) {
+                        let _ = capture_path(store, &root, path);
+                    }
+                }
+                continue;
+            }
+            for path in paths {
+                if is_skipped(&store_dir, &path) {
+                    continue;
+                }
+                let is_dir = false;
+                if matcher.matched(&path, is_dir).is_ignore() {
+                    continue;
+                }
+                match capture_path(store, &root, &path) {
+                    Ok(Outcome::Captured(_)) => {
+                        if let Some(rel) = rel_string(&root, &path) {
+                            println!("captured {rel}");
+                        }
+                    }
+                    Ok(Outcome::Deleted(_)) => {
+                        if let Some(rel) = rel_string(&root, &path) {
+                            println!("captured {rel} (deleted)");
+                        }
+                    }
+                    Ok(Outcome::Unchanged) => {}
+                    Err(e) => eprintln!("undoscope: capture failed for {}: {e}", path.display()),
+                }
+            }
+        }
+    }
+}
