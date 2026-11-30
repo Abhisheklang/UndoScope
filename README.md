@@ -15,9 +15,12 @@ reported as one move, on both files, not as a deletion and an unrelated
 addition. Anything it cannot name gets an honestly labelled line diff
 instead.
 
-This is v1.1: the watcher and store from v0.1, the semantic core from
+This is v1.2: the watcher and store from v0.1, the semantic core from
 v0.5, the local web UI, folder rewind and retention rules from v1.0,
-and prose events, cross-file move detection and history search on top.
+prose events, cross-file move detection and history search from v1.1,
+and on top of those a periodic watcher sweep that recovers changes
+whose filesystem events were lost, plus verified Windows and macOS
+builds.
 
 ## The measured numbers
 
@@ -28,7 +31,14 @@ down so they can be re-run.
 - Capture reliability: in the burst gate, 10,000 files were created in a
   watched folder and 2,000 of them then modified. The index ended with
   exactly 10,000 files and 12,000 versions, and the stored contents of
-  200 sampled files matched byte for byte. Zero missed versions.
+  200 sampled files matched byte for byte. Zero missed versions. The
+  gate now passes in the flat layout too (all 10,000 files in one
+  directory), and the watcher's 30 second sweep recovers changes whose
+  events were lost, proven in the v1.2 gate notes below.
+- Sweep cost: one sweep of a settled 10,000-file tree takes about
+  58 ms and reads no file contents; on a 150-file tree it takes about
+  1 ms. At the 30 second interval that is about 0.2% of one core on
+  the big tree and nothing worth measuring on the small one.
 - Dedup: watching the quarry repository and then editing 17 files and
   duplicating its source and docs trees left the store holding
   22,613,873 raw bytes in 14,994,683 stored bytes: a 1.51x dedup ratio,
@@ -75,13 +85,19 @@ its own README:
   UndoScope's timeline names structural events for code, with the line
   counts kept as the fallback.
 - It is a desktop app covering Linux, Windows and macOS. UndoScope is a
-  CLI plus a localhost web page, verified on Linux only so far.
+  CLI plus a localhost web page; as of v1.2 its release build, test
+  suite and semantic eval run green on all three platforms in CI (see
+  the v1.2 gate notes).
 
 ## What works today
 
 - `watch` follows one folder in the foreground and captures every
   change, with a short debounce so an editor saving a file five times
-  in a burst produces one version, not five half-written ones.
+  in a burst produces one version, not five half-written ones. Every
+  30 seconds it also sweeps the tree and records whatever the
+  filesystem events missed, deletions included: a dropped event used
+  to mean a lost version, and now it means a version that arrives up
+  to half a minute late.
 - `serve` opens a web UI on http://127.0.0.1:7878 (localhost only): the
   file list, the timeline with its semantic events, a search page over
   the whole history, a page per version with a folded line diff and
@@ -131,6 +147,25 @@ its own README:
 - Deleted files are recorded too, and restoring an earlier version
   brings them back.
 
+## Install
+
+Three ways, in the order most people will want them:
+
+- Release binaries: the v1.2.0 release on GitHub carries one binary
+  per platform: Linux x86_64, Windows x86_64, macOS arm64 and macOS
+  x86_64. Download one, put it somewhere on your PATH, run it. The
+  binaries are unsigned, so macOS wants a right-click and Open the
+  first time, and Windows may show its SmartScreen prompt.
+- From source with cargo: `cargo install --git
+  https://github.com/Abhisheklang/UndoScope --bin undoscope`, or
+  clone the repo and `cargo build --release`.
+- What is verified where: Linux is the development platform and is
+  verified end to end by hand. Windows and macOS are verified by CI
+  on real runners (GitHub Actions windows-latest and macos-latest):
+  the release build, the full test suite and the semantic eval run
+  there on every push. That is not the same as a long soak on a
+  physical machine, and the honest limits below say so.
+
 ## Usage
 
 ```
@@ -171,6 +206,49 @@ and GitHub's Primer principles, both read live, and DESIGN.md says
 exactly that.
 
 ## Gate results
+
+### v1.2 (2026-11-30)
+
+- The watcher gained a periodic sweep, aimed at the one soft spot the
+  v1.1 work had exposed: in a flat folder (10,000 files in a single
+  directory) a burst could stall per-path capture, because a path
+  whose one capture attempt failed at the wrong moment was never
+  looked at again. Every 30 seconds the watcher now re-walks the
+  tree, records edits and creations the events missed, and records
+  deletions of files whose delete event never arrived. Unchanged
+  files are settled by stat alone (size matches, and an mtime no
+  newer than the latest version's capture time) and are never read;
+  only a file that fails that check is hashed and decided for sure.
+- Sweep recovery, proven deterministically: with capture paused (the
+  state in which the watcher drains and drops every event), a file
+  was edited, a file deleted and a file created. None of it was
+  recorded while paused. After unpausing, the sweep recorded all
+  three, and the watcher logged the pickup.
+- Burst gates, both layouts, against the v1.2 binary: the flat gate
+  (10,000 files in one directory, then 2,000 modified) ended at
+  exactly 10,000 files and 12,000 versions with 200 sampled files
+  byte for byte, and the original nested gate (100 directories of
+  100) passed unchanged. In the flat run the event path happened to
+  drop nothing, so the gate alone does not prove recovery; the
+  paused run above does.
+- Sweep idle cost, measured on this machine with a timing harness
+  against the release build: a sweep of a settled 10,000-file tree
+  takes about 58 ms and reads no file contents, where a full rescan
+  of the same tree takes about 242 ms. On a 150-file tree a sweep
+  takes about 1 ms. At a 30 second interval, the 10,000-file figure
+  is about 0.2% of one core.
+- Platforms: CI now runs on every push on ubuntu-latest,
+  windows-latest and macos-latest, and each job builds the release
+  binary, runs the full test suite and runs the semantic eval. All
+  three were green on the v1.2 code with no platform-specific fixes
+  needed: run 46404496574, jobs 141799178423 (Ubuntu), 141799177945
+  (Windows) and 141799178759 (macOS). The eval numbers are the same
+  on every platform: code 40 of 40, prose 18 of 18, cross-file 12 of
+  12. A .gitattributes file pins LF line endings on checkout so the
+  corpus is scored on the same bytes everywhere.
+- Test suite: 53 tests, all passing: the 50 from v1.1 plus 3 sweep
+  tests (a missed edit and a missed delete recovered, an unchanged
+  tree recording nothing, a same-size edit still read and caught).
 
 ### v1.1 (2026-11-30)
 
@@ -321,8 +399,16 @@ this repo, with the ground truth known by construction. Run it with
   went in between are gone.
 - The web UI binds to localhost and has no authentication, because it
   is meant for the machine the folder is on. Do not expose it.
-- Linux is the only platform this has run on so far. Windows and macOS
-  are untested.
+- Windows and macOS are verified by CI on GitHub's runners (release
+  build, full test suite, eval), not by a long soak on physical
+  machines. Watcher behaviour over weeks of real use on those
+  platforms is still unproven, and the macOS x86_64 binary is a
+  cross build from an arm64 runner.
+- The sweep's quick check trusts size and mtime. A tool that copies
+  a file in while preserving an old mtime (cp -p, tar) can make a
+  changed file look unchanged to the sweep until its next real edit.
+  The check only ever skips a read: the event path is unaffected,
+  and a full scan still reads everything.
 - Binary files are versioned like everything else but never diffed.
 - This is history, not backup. If the disk dies, the store dies with
   it, unless you point `--store` at another disk yourself.
