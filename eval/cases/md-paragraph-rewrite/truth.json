@@ -1,0 +1,14 @@
+{
+  "language": "markdown",
+  "source": "quarry/README.md",
+  "expected": [
+    {
+      "kind": "paragraph-removed",
+      "subject": "**What is BM25?** The ranking function most real search e..."
+    },
+    {
+      "kind": "paragraph-added",
+      "subject": "**How are snippets built?** When a page matches, the engi..."
+    }
+  ]
+}

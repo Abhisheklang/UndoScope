@@ -8,12 +8,16 @@ twenty minutes ago or what changed in it.
 
 The timeline does not stop at line counts. For Rust, TypeScript/
 JavaScript and Python files it names what changed in the code: a function
-renamed, a parameter added, a block moved. Anything it cannot name gets
-an honestly labelled line diff instead.
+renamed, a parameter added, a block moved. Markdown and plain text files
+get the same treatment in prose terms: a heading renamed, a paragraph
+edited, a section moved. A function that moves to another file is
+reported as one move, on both files, not as a deletion and an unrelated
+addition. Anything it cannot name gets an honestly labelled line diff
+instead.
 
-This is v1.0: the watcher and store from v0.1, the semantic core from
-v0.5, and a local web UI served by the tool itself, with folder rewind
-and retention rules.
+This is v1.1: the watcher and store from v0.1, the semantic core from
+v0.5, the local web UI, folder rewind and retention rules from v1.0,
+and prose events, cross-file move detection and history search on top.
 
 ## The measured numbers
 
@@ -36,6 +40,15 @@ down so they can be re-run.
   delete plus an add. Read the caveat in the v0.5 gate notes below
   before quoting that number: 40 single-edit cases, built by the same
   person who built the engine.
+- Prose and cross-file accuracy (v1.1): on 15 labelled prose cases
+  (heading renames, paragraph edits and moves, a section move, list
+  changes, in a real README and a small notes file) the prose engine
+  scored 100% precision and 100% recall, 18 of 18 events. On 7
+  cross-file cases (moves between files, a move with an edit, a move
+  into a new file, a move with a rename, and a false-friend pair that
+  must not match) cross-file detection scored 100% and 100%, 12 of 12
+  events, with the false friend correctly left unpaired. Same caveat
+  as the code corpus: single-edit cases, built by the engine's author.
 - Storage overhead: a store is the blobs plus a SQLite index. The
   dedup numbers above count content bytes in blobs; the index for the
   burst corpus (10,000 files, 12,000 versions) measured 4,149,248
@@ -70,10 +83,11 @@ its own README:
   change, with a short debounce so an editor saving a file five times
   in a burst produces one version, not five half-written ones.
 - `serve` opens a web UI on http://127.0.0.1:7878 (localhost only): the
-  file list, the timeline with its semantic events, a page per version
-  with a folded line diff and the content, restore buttons, a folder
-  rewind form, retention controls, and a pause button that stops
-  capture without stopping the watcher.
+  file list, the timeline with its semantic events, a search page over
+  the whole history, a page per version with a folded line diff and
+  the content, restore buttons, a folder rewind form, retention
+  controls, and a pause button that stops capture without stopping
+  the watcher.
 - Content-addressed storage: each unique file content is stored once,
   by its BLAKE3 hash, no matter how many files or versions share it.
 - Ignore rules in .gitignore syntax are respected, with or without a
@@ -84,6 +98,22 @@ its own README:
   moves are similarity-based guesses, so they are labelled detected and
   carry a confidence; plain additions, removals and signature or body
   changes are not guesses and are stated flatly.
+- Prose events for Markdown and plain text files, in the same timeline
+  and the same words: `renamed the heading `Setup` to `Setup steps``,
+  `edited the paragraph ...`, `moved the section `Roadmap``. A
+  paragraph rewritten beyond recognition is reported honestly as a
+  removal plus an addition, not dressed up as an edit.
+- Cross-file moves: when a function leaves one file and a highly
+  similar one arrives in another file in the same capture window (one
+  scan, or one burst of saves), both versions say so: `moved `greet`
+  to `b.py` (detected, 1.00 confidence)` and `moved `greet` from
+  `a.py``. The window is the evidence; changes that land in separate
+  bursts are never paired after the fact.
+- `search` looks across the whole history: a text finds versions whose
+  content contains it (including versions that no longer exist on
+  disk) and events that mention it, and `--kind` lists every event of
+  one kind, so "show every rename in this folder" is one command. The
+  web UI has the same search on its own page.
 - `restore` puts a file back to any recorded version. The current state
   is captured as a snapshot first, so a restore can itself be undone by
   restoring to that snapshot.
@@ -109,6 +139,8 @@ cargo build --release
 undoscope watch ~/work/notes --store ~/work/.undoscope-store
 undoscope serve --store ~/work/.undoscope-store
 undoscope timeline shopping-list.txt --store ~/work/.undoscope-store
+undoscope search greet --store ~/work/.undoscope-store
+undoscope search --kind function-renamed --store ~/work/.undoscope-store
 undoscope restore shopping-list.txt --version 4 --store ~/work/.undoscope-store
 undoscope rewind --at 2026-11-30T14:25 --store ~/work/.undoscope-store
 undoscope prune --older-than-days 90 --max-mb 500 --store ~/work/.undoscope-store
@@ -139,6 +171,46 @@ and GitHub's Primer principles, both read live, and DESIGN.md says
 exactly that.
 
 ## Gate results
+
+### v1.1 (2026-11-30)
+
+The labelled corpus grew two more parts next to the code corpus, all
+run by `cargo run --release --bin eval` and reported in
+`eval/results.md`, each scored separately:
+
+- Prose: 15 cases, 18 labelled events, built from scripted edits to
+  this repo's neighbour README (quarry's) plus a small hand-written
+  notes file. Precision 100% (18 of 18), recall 100% (18 of 18).
+  Per kind: heading-added 1/1, heading-removed 1/1, heading-renamed
+  2/2, section-moved 1/1, paragraph-added 4/4, paragraph-removed 4/4,
+  paragraph-edited 3/3, paragraph-moved 2/2. One case was redesigned
+  while building the corpus, and the reason is worth more than the
+  number: moving a section one place down, past a smaller neighbour,
+  is ambiguous from order alone (either section could have been the
+  one cut), and the engine blames the smaller of the two. The shipped
+  case moves a section a long way, where the answer is not ambiguous.
+- Cross-file: 7 cases, 12 labelled events, run through the real
+  capture path into a real store. Precision 100% (12 of 12), recall
+  100% (12 of 12): a move between two Python files, the same move with
+  a body edit on the way, a move into a file that did not exist yet, a
+  Rust move, a TypeScript move, a TypeScript move with a rename on the
+  way, and a false-friend pair (a function removed here, a different
+  function with a passing resemblance added there) that was correctly
+  left unpaired.
+- The code corpus is unchanged: 100% precision, 100% recall, 40 of
+  40, re-run against the v1.1 engine.
+- Test suite: 50 tests, all passing: 24 unit, 5 capture round-trip, 4
+  semantic integration, 5 retention and rewind, 4 prose integration,
+  5 cross-file integration, 3 search integration.
+- The v0.1 burst gate re-ran against the v1.1 binary and passed:
+  10,000 files, 12,000 versions, 200 sampled files byte for byte,
+  zero missed versions.
+- A live end-to-end run against a real watcher: a function moved from
+  one Python file to another inside one save burst and appeared in
+  the CLI timeline and the web UI as a move on both files at 1.00
+  confidence, a Markdown heading rename and paragraph move appeared
+  alongside it, and CLI and UI searches (by text and by event kind)
+  found all of them.
 
 ### v1.0 (2026-11-30)
 
@@ -218,12 +290,29 @@ this repo, with the ground truth known by construction. Run it with
 
 ## Honest limits
 
-- Semantic events cover Rust, TypeScript/JavaScript and Python only.
-  Other languages, unparsable code and files over 8 MB get the plain
-  line diff, honestly labelled.
+- Semantic events cover Rust, TypeScript/JavaScript and Python for
+  code, and Markdown and plain text for prose. Other languages,
+  unparsable code and files over 8 MB get the plain line diff,
+  honestly labelled.
 - Renames and moves are similarity guesses with a confidence, and they
   will sometimes be wrong. A renamed type reads as a removal plus an
   addition, not a rename.
+- Cross-file moves are only detected inside one capture window: one
+  scan, or one burst of saves the watcher debounces together. Move a
+  function, wait a minute, then save the other file, and history will
+  show a removal and an addition, because the pairing evidence is
+  gone. The confidence is the rename score, and a similar-but-distinct
+  function arriving in the same window can in principle be paired by
+  mistake; the corpus has one such false-friend case and it stays
+  unpaired, but one case is not a proof.
+- When two neighbouring sections swap places, order alone cannot say
+  which one was cut and pasted. The prose engine blames the smaller
+  of the two and labels it detected, like every other guess.
+- Inside a Markdown file, code blocks are matched as whole blocks or
+  not at all: editing the inside of a code block produces no prose
+  event, only the line counts. A heading that changes level reads as
+  a removal plus an addition. Setext headings (underlined with === or
+  ---) are not recognised; ATX headings (starting with #) are.
 - Blobs are stored uncompressed. On text-heavy histories a compressing
   tool keeps the same history in fewer bytes.
 - One folder per watch process, and the process has to be running for
@@ -246,6 +335,6 @@ cargo run --release --bin eval
 ```
 
 The code is a small library (store, capture, diff, watch, semantic,
-web) with a thin CLI on top, so the capture engine can be tested
+prose, web) with a thin CLI on top, so the capture engine can be tested
 without the watcher. The web UI is rendered by the binary itself: no
 frontend build step, no assets on disk.

@@ -1,0 +1,10 @@
+{
+  "language": "markdown",
+  "source": "quarry/README.md",
+  "expected": [
+    {
+      "kind": "section-moved",
+      "subject": "Roadmap"
+    }
+  ]
+}

@@ -1,5 +1,58 @@
 use similar::{Algorithm, ChangeTag, TextDiff};
 
+pub enum DiffLine {
+    Context(String),
+    Added(String),
+    Removed(String),
+    Fold, // a run of unchanged lines, folded away
+}
+
+// A flat line-by-line rendering for the web UI: context, additions and
+// removals in file order, with a little context kept around each change
+// and long unchanged runs folded to a Fold marker.
+// None when either side is not plausible text, same rule as line_counts.
+pub fn unified(old: &[u8], new: &[u8]) -> Option<Vec<DiffLine>> {
+    if old.len() > MAX_TEXT_BYTES || new.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let old = std::str::from_utf8(old).ok()?;
+    let new = std::str::from_utf8(new).ok()?;
+    let diff = TextDiff::from_lines(old, new);
+    let all: Vec<DiffLine> = diff
+        .iter_all_changes()
+        .map(|c| {
+            let text = c.value().trim_end_matches(['\n', '\r']).to_string();
+            match c.tag() {
+                ChangeTag::Insert => DiffLine::Added(text),
+                ChangeTag::Delete => DiffLine::Removed(text),
+                ChangeTag::Equal => DiffLine::Context(text),
+            }
+        })
+        .collect();
+    // Keep 3 lines of context around changes; fold the rest.
+    const KEEP: usize = 3;
+    let mut keep = vec![false; all.len()];
+    for (i, line) in all.iter().enumerate() {
+        if !matches!(line, DiffLine::Context(_)) {
+            for j in i.saturating_sub(KEEP)..=(i + KEEP).min(all.len().saturating_sub(1)) {
+                keep[j] = true;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut folding = false;
+    for (i, line) in all.into_iter().enumerate() {
+        if keep[i] {
+            out.push(line);
+            folding = false;
+        } else if !folding {
+            out.push(DiffLine::Fold);
+            folding = true;
+        }
+    }
+    Some(out)
+}
+
 // Line counts are all v0.1 needs from a diff. Returns None when either side
 // is not plausible text, so binary versions just show no counts at all
 // instead of garbage numbers.

@@ -211,6 +211,7 @@ fn route(req: &Request, store_dir: &Path) -> Reply {
         ("GET", "/style.css") => Ok((CSS.to_string(), "text/css; charset=utf-8".to_string())),
         ("GET", "/") => home(req, store_dir),
         ("GET", "/timeline") => timeline(req, store_dir),
+        ("GET", "/search") => search_page(req, store_dir),
         ("GET", "/file") => file_page(req, store_dir),
         ("GET", "/version") => version_page(req, store_dir),
         ("GET", "/rewind") => rewind_form(req, store_dir),
@@ -241,7 +242,7 @@ fn page(store: &Store, title: &str, notice: Option<&str>, body: &str) -> String 
         _ => String::new(),
     };
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{} - UndoScope</title>\n<link rel=\"stylesheet\" href=\"/style.css\">\n<script>try{{var t=localStorage.getItem('undoscope-theme');if(t)document.documentElement.dataset.theme=t;}}catch(e){{}}</script>\n</head>\n<body>\n<header>\n<div class=\"head-in\">\n<a class=\"brand\" href=\"/\">UndoScope</a>\n<span class=\"root\">{}</span>\n<nav>\n<a href=\"/\">Files</a>\n<a href=\"/timeline\">Timeline</a>\n<a href=\"/rewind\">Rewind</a>\n<a href=\"/#retention\">Retention</a>\n</nav>\n{}\n<button type=\"button\" id=\"theme\">Theme</button>\n</div>\n</header>\n<main>\n{}\n{}\n</main>\n<script>document.getElementById('theme').addEventListener('click',function(){{var h=document.documentElement;var dark=h.dataset.theme==='dark'||(!h.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches);var next=dark?'light':'dark';h.dataset.theme=next;try{{localStorage.setItem('undoscope-theme',next);}}catch(e){{}}}});</script>\n</body>\n</html>",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{} - UndoScope</title>\n<link rel=\"stylesheet\" href=\"/style.css\">\n<script>try{{var t=localStorage.getItem('undoscope-theme');if(t)document.documentElement.dataset.theme=t;}}catch(e){{}}</script>\n</head>\n<body>\n<header>\n<div class=\"head-in\">\n<a class=\"brand\" href=\"/\">UndoScope</a>\n<span class=\"root\">{}</span>\n<nav>\n<a href=\"/\">Files</a>\n<a href=\"/timeline\">Timeline</a>\n<a href=\"/search\">Search</a>\n<a href=\"/rewind\">Rewind</a>\n<a href=\"/#retention\">Retention</a>\n</nav>\n{}\n<button type=\"button\" id=\"theme\">Theme</button>\n</div>\n</header>\n<main>\n{}\n{}\n</main>\n<script>document.getElementById('theme').addEventListener('click',function(){{var h=document.documentElement;var dark=h.dataset.theme==='dark'||(!h.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches);var next=dark?'light':'dark';h.dataset.theme=next;try{{localStorage.setItem('undoscope-theme',next);}}catch(e){{}}}});</script>\n</body>\n</html>",
         esc(title),
         esc(&root),
         pause_btn,
@@ -438,6 +439,94 @@ fn timeline(req: &Request, store_dir: &Path) -> Reply {
         ));
     }
     html(page(&store, "Timeline", get(&req.query, "msg"), &body))
+}
+
+// The event kinds the search form offers. The store accepts any kind
+// string; these are the ones the engines actually produce.
+const SEARCH_KINDS: &[&str] = &[
+    "function-added",
+    "function-removed",
+    "function-renamed",
+    "signature-changed",
+    "body-changed",
+    "type-added",
+    "type-removed",
+    "import-changed",
+    "block-moved",
+    "block-moved-across-files",
+    "file-renamed",
+    "heading-added",
+    "heading-removed",
+    "heading-renamed",
+    "section-moved",
+    "paragraph-added",
+    "paragraph-removed",
+    "paragraph-edited",
+    "paragraph-moved",
+];
+
+fn search_page(req: &Request, store_dir: &Path) -> Reply {
+    let store = open_ro(store_dir)?;
+    let q = get(&req.query, "q").unwrap_or("");
+    let kind = get(&req.query, "kind").unwrap_or("");
+    let mut options = String::from("<option value=\"\">any kind</option>");
+    for k in SEARCH_KINDS {
+        let selected = if *k == kind { " selected" } else { "" };
+        options.push_str(&format!("<option value=\"{k}\"{selected}>{k}</option>"));
+    }
+    let mut body = format!(
+        "<h1>Search the history</h1>\
+         <p class=\"muted\">The text matches event subjects and details, and the content of recorded versions. \
+         The kind filter lists events of one kind, with or without a text.</p>\
+         <form method=\"get\" action=\"/search\">\
+         <label for=\"q\">Text</label>\
+         <input id=\"q\" name=\"q\" type=\"text\" value=\"{}\">\
+         <label for=\"kind\">Event kind</label>\
+         <select id=\"kind\" name=\"kind\">{options}</select>\
+         <p><button type=\"submit\" class=\"primary\">Search</button></p></form>",
+        esc(q)
+    );
+    if !q.is_empty() || !kind.is_empty() {
+        let kind_filter = if kind.is_empty() { None } else { Some(kind) };
+        let text_filter = if q.is_empty() { None } else { Some(q) };
+        let events = store
+            .search_events(kind_filter, text_filter, 100)
+            .map_err(|e| (500, e.to_string()))?;
+        body.push_str("<h2>Events</h2>");
+        if events.is_empty() {
+            body.push_str("<p>No events match.</p>");
+        }
+        for hit in &events {
+            body.push_str(&format!(
+                "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><a class=\"mono\" href=\"/version?id={}\">{}</a><span class=\"muted\">version #{}</span></div><ul class=\"events\"><li>{}</li></ul></div>",
+                esc(&fmt_ts(hit.captured_at)),
+                hit.version_id,
+                esc(&hit.path),
+                hit.version_id,
+                esc(&semantic::sentence(&hit.event))
+            ));
+        }
+        if !q.is_empty() {
+            let content = store
+                .search_content(q, 100)
+                .map_err(|e| (500, e.to_string()))?;
+            body.push_str("<h2>Content matches</h2>");
+            if content.is_empty() {
+                body.push_str("<p>No recorded version contains that text.</p>");
+            }
+            for hit in &content {
+                body.push_str(&format!(
+                    "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><a class=\"mono\" href=\"/version?id={}\">{}</a><span class=\"muted\">version #{}</span></div><p class=\"mono small\">{}</p></div>",
+                    esc(&fmt_ts(hit.captured_at)),
+                    hit.version_id,
+                    esc(&hit.path),
+                    hit.version_id,
+                    esc(&hit.snippet)
+                ));
+            }
+        }
+    }
+    html(page(&store, "Search", get(&req.query, "msg"), &body))
 }
 
 fn file_page(req: &Request, store_dir: &Path) -> Reply {

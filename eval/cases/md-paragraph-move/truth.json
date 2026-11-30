@@ -1,0 +1,10 @@
+{
+  "language": "markdown",
+  "source": "quarry/README.md",
+  "expected": [
+    {
+      "kind": "paragraph-moved",
+      "subject": "Re-running `node src/crawl.ts --live` resumes: pages alre..."
+    }
+  ]
+}

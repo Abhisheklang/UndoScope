@@ -61,15 +61,17 @@ fn rename_is_stored_on_the_new_version() {
 
 #[test]
 fn plain_files_keep_the_line_diff_and_get_no_events() {
+    // A .log file has no engine at all: not code, not prose (.txt is
+    // prose since v1.1 and gets paragraph events; see tests/prose.rs).
     let (root, _dir, mut store) = setup("plain");
-    let file = root.join("list.txt");
+    let file = root.join("list.log");
     fs::write(&file, "one\ntwo\nthree\n").unwrap();
     capture(&mut store, &root, &file);
     fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
     let v2 = capture(&mut store, &root, &file);
 
     assert!(store.events_for_version(v2).unwrap().is_empty());
-    let versions = store.versions_for("list.txt").unwrap();
+    let versions = store.versions_for("list.log").unwrap();
     assert_eq!(versions[0].lines_added, Some(1));
     assert_eq!(versions[0].lines_removed, Some(0));
 }

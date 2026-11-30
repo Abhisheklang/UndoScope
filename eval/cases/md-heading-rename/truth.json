@@ -1,0 +1,11 @@
+{
+  "language": "markdown",
+  "source": "quarry/README.md",
+  "expected": [
+    {
+      "kind": "heading-renamed",
+      "subject": "Why build a search engine from scratch?",
+      "to": "Why build a search engine yourself?"
+    }
+  ]
+}
