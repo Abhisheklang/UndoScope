@@ -28,7 +28,7 @@ fn setup(tag: &str) -> (PathBuf, PathBuf, Store) {
 // tests can lay out a history in the past instead of racing the clock.
 fn record_at(store: &mut Store, path: &str, content: Option<&[u8]>, at: i64, kind: &str) {
     let hash = match content {
-        Some(bytes) => Some(store.put_blob(bytes).unwrap()),
+        Some(bytes) => Some(store.put_content(bytes).unwrap()),
         None => None,
     };
     let size = content.map(|b| b.len() as i64).unwrap_or(0);
@@ -100,7 +100,7 @@ fn rewind_records_the_state_it_leaves_behind() {
     // Pruning everything older than any real time must keep the content
     // the file currently holds.
     store.prune(Some(i64::MAX), None).unwrap();
-    assert_eq!(store.read_blob(&bee_hash).unwrap(), b"bee\n");
+    assert_eq!(store.read_content(&bee_hash).unwrap(), b"bee\n");
     assert_eq!(store.versions_for("b.txt").unwrap().len(), 1);
 }
 
@@ -111,9 +111,9 @@ fn prune_by_age_keeps_the_latest_version() {
     record_at(&mut store, "x.txt", Some(b"first"), 1000, "created");
     record_at(&mut store, "x.txt", Some(b"second"), 2000, "modified");
     record_at(&mut store, "x.txt", Some(b"third"), 3000, "modified");
-    // w shares its only blob with z's first version. w's version is its
-    // latest, so it is protected, and the shared blob must survive z's
-    // old version being pruned.
+    // w shares its only content with z's first version. w's version is
+    // its latest, so it is protected, and the shared content must
+    // survive z's old version being pruned.
     record_at(&mut store, "z.txt", Some(b"shared"), 1000, "created");
     record_at(&mut store, "z.txt", Some(b"z newer"), 3000, "modified");
     record_at(&mut store, "w.txt", Some(b"shared"), 1000, "created");
@@ -121,17 +121,19 @@ fn prune_by_age_keeps_the_latest_version() {
     let report = store.prune(Some(2500), None).unwrap();
     assert_eq!(report.versions_removed, 3, "x v1, x v2 and z v1 are old and not latest");
     let shared_hash = blake3::hash(b"shared").to_hex().to_string();
-    assert_eq!(store.read_blob(&shared_hash).unwrap(), b"shared");
+    assert_eq!(store.read_content(&shared_hash).unwrap(), b"shared");
     let third_hash = blake3::hash(b"third").to_hex().to_string();
-    assert_eq!(store.read_blob(&third_hash).unwrap(), b"third");
-    // The pruned blobs are gone from the disk, not just from the index.
+    assert_eq!(store.read_content(&third_hash).unwrap(), b"third");
+    // The pruned chunks are gone from the disk, not just from the
+    // index. "first" is a single chunk, so its chunk hash is the hash
+    // of the content itself.
     let first_hash = blake3::hash(b"first").to_hex().to_string();
-    let blob_file = store_dir
-        .join("blobs")
+    let chunk_file = store_dir
+        .join("chunks")
         .join(&first_hash[..2])
         .join(&first_hash);
-    assert!(!blob_file.exists());
-    assert_eq!(report.blobs_removed, 2, "first and second, shared survives");
+    assert!(!chunk_file.exists());
+    assert_eq!(report.chunks_removed, 2, "first and second, shared survives");
     // Every file still has exactly its latest version.
     assert_eq!(store.versions_for("x.txt").unwrap().len(), 1);
     assert_eq!(store.versions_for("w.txt").unwrap().len(), 1);

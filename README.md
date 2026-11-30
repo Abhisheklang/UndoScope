@@ -15,12 +15,17 @@ reported as one move, on both files, not as a deletion and an unrelated
 addition. Anything it cannot name gets an honestly labelled line diff
 instead.
 
-This is v1.2: the watcher and store from v0.1, the semantic core from
+This is v2.0: the watcher and store from v0.1, the semantic core from
 v0.5, the local web UI, folder rewind and retention rules from v1.0,
 prose events, cross-file move detection and history search from v1.1,
-and on top of those a periodic watcher sweep that recovers changes
-whose filesystem events were lost, plus verified Windows and macOS
-builds.
+the periodic watcher sweep and verified Windows and macOS builds from
+v1.2, and on top of those three things. The store now dedups at chunk
+level, so a small edit to a large file stores only the chunks that
+changed. One process can watch a whole machine's worth of folders at
+once, each with its own store, with the web UI switching between
+them. And a store can be created encrypted, its contents protected
+by a passphrase. The v2.0 gate notes below carry the measurements,
+including the ones that cut against the headline.
 
 ## The measured numbers
 
@@ -44,6 +49,16 @@ down so they can be re-run.
   22,613,873 raw bytes in 14,994,683 stored bytes: a 1.51x dedup ratio,
   33.7% saved. The initial scan alone recorded 7,681,410 raw bytes in
   7,648,445 stored.
+- Chunk-level dedup (v2.0), measured two ways, in the v2.0 gate notes
+  below. On the quarry scenario re-run against the chunk store, the
+  same history that a file-level store would hold in 7,767,589 bytes
+  (the sum of its distinct whole contents, computed from the same
+  index) is held in 7,694,606 bytes of chunks: a small gain, because
+  quarry's files are small and most are a chunk or two. On the
+  workload chunking exists for, a 24 MiB log file edited in 50 small
+  places, one version per edit, the file-level figure is 1,258,292,750
+  bytes (51 whole copies) and the chunk store holds 25,975,311 bytes:
+  one copy of the file plus about 800 KB of changed chunks.
 - Event accuracy: on a labelled corpus of 40 real edits, the semantic
   engine scored 100% precision and 100% recall, including 6 of 6
   rename-plus-edit cases, the case a hash-based approach reads as a
@@ -74,13 +89,16 @@ session that this headless VM does not have, so no storage numbers for
 it are claimed here. What can be compared honestly is the design, from
 its own README:
 
-- Both tools use the same storage shape: a content-addressed blob store
-  with file-level dedup and a SQLite index. ZFileTimeMachine hashes with
-  SHA-256, UndoScope with BLAKE3. On identical content the raw stored
-  bytes should land in the same place.
-- ZFileTimeMachine offers optional zstd compression of blobs. UndoScope
-  v1.0 stores blobs uncompressed, so on compressible text a compressed
-  ZFileTimeMachine store would be smaller. That gap is real and known.
+- Both tools use a content-addressed store with a SQLite index.
+  ZFileTimeMachine dedups at file level and hashes with SHA-256;
+  UndoScope hashes with BLAKE3 and, since v2.0, dedups at chunk level,
+  so on histories with large, lightly edited files UndoScope should
+  hold the same history in fewer bytes. On small-file histories the
+  two land in about the same place.
+- ZFileTimeMachine offers optional zstd compression of blobs.
+  UndoScope stores chunks uncompressed, so on compressible text a
+  compressed ZFileTimeMachine store would be smaller. That gap is
+  real and known.
 - Its history shows line added and removed counts per version.
   UndoScope's timeline names structural events for code, with the line
   counts kept as the fallback.
@@ -106,6 +124,33 @@ its own README:
   the watcher.
 - Content-addressed storage: each unique file content is stored once,
   by its BLAKE3 hash, no matter how many files or versions share it.
+  Since v2.0 the content is cut into chunks first (content-defined
+  chunking, boundaries set by the bytes themselves, averaging about
+  10 KB), and the sharing happens per chunk: two versions of a large
+  file that differ in one paragraph share every chunk but that
+  paragraph's. A v1 store is migrated in place the first time v2.0
+  opens it: the old whole-content blobs are re-stored as chunks and
+  the old layout is dropped. Content hashes do not change, so no
+  version is rewritten.
+- `machine` watches several folders in one process, listed one per
+  line in a config file. Each folder keeps its own store, the same
+  store a plain `watch` of it would use, so one folder's history can
+  be pruned, paused or deleted without touching the others, and a
+  damaged store costs one folder's history, not the machine's. The
+  web UI lists every watched folder in a switcher row and serves each
+  store's pages. On top of .gitignore, a built-in skip list keeps
+  machine-generated directories out of every history: node_modules,
+  target, __pycache__, .cache, .venv and venv, .next, .turbo,
+  .gradle, .pytest_cache, .mypy_cache.
+- Encrypted stores: `watch --encrypt` (or `machine --encrypt`)
+  creates a store whose chunk contents are encrypted at rest with
+  XChaCha20-Poly1305, the key derived from your passphrase with
+  Argon2id. Capture, restore and the web UI work as usual once the
+  store is unlocked at startup; a wrong passphrase fails cleanly with
+  "the passphrase did not unlock this store". Read the threat model
+  in the honest limits before relying on it: the index is not
+  encrypted, so paths, times, sizes, content hashes and event
+  metadata stay readable. Only the contents are protected.
 - Ignore rules in .gitignore syntax are respected, with or without a
   git repo present. The .git folder itself is never captured.
 - `timeline` lists versions with timestamps and line-change counts, and
@@ -179,6 +224,8 @@ Three ways, in the order most people will want them:
 cargo build --release
 
 undoscope watch ~/work/notes --store ~/work/.undoscope-store
+undoscope watch ~/work/notes --encrypt
+undoscope machine ~/work/machine.txt
 undoscope serve --store ~/work/.undoscope-store
 undoscope timeline shopping-list.txt --store ~/work/.undoscope-store
 undoscope search greet --store ~/work/.undoscope-store
@@ -197,10 +244,19 @@ is taken.
 
 ## How it stores things
 
-A store is a plain directory: `blobs/` holds one file per unique
-content, named by hash, and `index.db` is a SQLite database with the
-file list, the version history and the semantic events. Nothing is
-uploaded anywhere. There are no accounts and no telemetry.
+A store is a plain directory: `chunks/` holds one file per unique
+chunk of content, named by its hash, and `index.db` is a SQLite
+database with the file list, the version history, the semantic
+events, and the list of chunks each content is made of. A version
+names a whole content by its BLAKE3 hash; reading it reassembles the
+chunks in order. Nothing is uploaded anywhere. There are no accounts
+and no telemetry.
+
+An encrypted store has the same shape with two differences: each
+chunk file holds a nonce and ciphertext instead of the chunk's
+bytes, and chunk files are named by a keyed hash of the chunk hash,
+so the directory listing does not reveal which chunks are inside.
+The index is unchanged and unencrypted.
 
 ## Design
 
@@ -213,6 +269,74 @@ and GitHub's Primer principles, both read live, and DESIGN.md says
 exactly that.
 
 ## Gate results
+
+### v2.0 (2026-11-30)
+
+- Chunk-level dedup. Contents are cut with content-defined chunking
+  (a gear hash; the cut reads the hash's top bits and uses a strict
+  mask below an 8 KB target and a loose one above it; chunks run
+  2 KB to 64 KB, averaging about 10 KB). Two details of that design
+  were settled by measuring, and the losing variants are worth
+  recording: reading the hash's low bits starves on repetitive
+  content, whose last few bytes cycle (numbered log lines came out
+  as a handful of near-maximum chunks), and a buzhash-style rotation
+  cuts repetitive content well but never forgets, so one inserted
+  byte desynchronised every chunk after it (0 of 21 chunks survived
+  a one-byte insert in the test that now guards this; the shipped
+  rule keeps 17 of 18 on the same test, the eighteenth being the
+  chunk the byte landed in and its neighbour).
+- The store format decision: a v1 store is migrated in place on
+  first open. The old blobs are re-stored as chunks, the blobs table
+  and directory are dropped, and no version row changes, because a
+  content hash was always the BLAKE3 of the whole content. A test
+  builds a v1 store by hand, blob file and all, and reads it back
+  through the v2 code.
+- Storage measurement, the quarry scenario re-run against the chunk
+  store. The initial scan matched v1's published run byte for byte
+  (33 files, 7,681,410 raw bytes). After editing 17 files and
+  duplicating the source and docs trees: 48 files, 65 versions,
+  15,386,970 raw bytes. (The raw total differs from v1's published
+  run because the scenario was re-created, not replayed; the
+  original run's exact edit set was not recorded. The comparison
+  that matters is inside this one index.) A file-level store would
+  hold this history in 7,767,589 bytes, the sum of its distinct
+  whole contents. The chunk store holds it in 7,694,606 bytes
+  (732 chunks): 73 KB less, a small gain, because quarry's files are
+  small. The index for this store is 430,080 bytes.
+- Storage measurement, the workload chunking is for: a log file of
+  25,165,855 bytes (24 MiB of numbered lines) edited in 50 small
+  places, one version per edit, 51 versions in all. File-level
+  storage of that history is 1,258,292,750 bytes, 51 whole copies.
+  The chunk store holds it in 25,975,311 bytes (2,071 chunks): the
+  file once, plus about 810 KB of changed chunks. 48.44x against
+  the raw total.
+- Whole-machine mode, proven live: one `machine` process watching
+  two folders from a config file; the web UI listed both folders in
+  its switcher, served each folder's pages, and edits made in both
+  folders while it ran were captured into their own stores.
+- Encrypted store, proven live and in tests: a file's secret string
+  is absent from every byte of the encrypted store's directory
+  (grep finds nothing) and present in a plain store of the same
+  file. A wrong passphrase fails with "the passphrase did not unlock
+  this store" and nothing is read. The overhead is visible on small
+  files: one 33 byte file occupies 73 bytes stored (24 nonce, 16
+  authentication tag), so an encrypted store of many small files is
+  bigger than the content it holds.
+- Test suite: 64 tests, all passing: 28 unit (including 4 chunking
+  tests: bounds and reassembly, the repetitive-content regression,
+  the one-byte-insert resync property) and 36 integration, 7 of them
+  new for v2.0 (chunk reassembly through the store, an edit sharing
+  most chunks, prune freeing a pruned content's chunks, the v1
+  migration, two roots keeping two stores, config parsing, and the
+  encrypted round-trip with a wrong-passphrase rejection).
+- Burst gates re-run against the v2.0 binary, both layouts, zero
+  missed versions: nested (100 folders of 100 files) reached 10,000
+  versions in 20 s and 12,000 in 6 s; flat (10,000 files in one
+  directory) reached 10,000 in 20 s and 12,000 in 4 s. Per-file
+  version counts were exact and 200 sampled files matched byte for
+  byte in each run.
+- Semantic eval unchanged: code 40 of 40, prose 18 of 18, cross-file
+  12 of 12, 100% precision and recall, re-run against the v2.0 code.
 
 ### v1.2 (2026-11-30)
 
@@ -418,12 +542,36 @@ this repo, with the ground truth known by construction. Run it with
   event, only the line counts. A heading that changes level reads as
   a removal plus an addition. Setext headings (underlined with === or
   ---) are not recognised; ATX headings (starting with #) are.
-- Blobs are stored uncompressed. On text-heavy histories a compressing
+- Chunks are stored uncompressed. On text-heavy histories a compressing
   tool keeps the same history in fewer bytes.
-- One folder per watch process, and the process has to be running for
-  changes to be captured live. A fresh scan on startup picks up
-  anything that changed while it was off, but states that came and
-  went in between are gone.
+- Chunk boundaries are content-defined, with one known blind spot:
+  content that is perfectly periodic with a short period (the same
+  sentence repeated verbatim for megabytes) can run to the 64 KB
+  maximum between cuts, because its hash window takes only a handful
+  of distinct values. Repetitive files with counters, timestamps or
+  varying line lengths cut normally. The cost is coarser dedup on
+  those pathological files, never lost history.
+- The encrypted store protects contents, and only contents. The
+  index (index.db) is not encrypted: file paths, version times and
+  sizes, content hashes, chunk hashes and the semantic events stay
+  readable to anyone who can read the store directory, and the
+  content hashes mean someone who already has a file can confirm
+  that its exact content is in the history. What encryption does
+  protect is the contents themselves if the disk, or a copy of the
+  store, is taken. It does not protect a running machine: while the
+  watcher or the web UI is up, the key is in that process's memory
+  and the contents are readable through it, like any unlocked
+  encrypted volume. Encryption also costs 40 bytes per chunk (a
+  24 byte nonce and a 16 byte tag), which is nothing on a 10 KB
+  chunk and more than the content itself on a tiny file. And a lost
+  passphrase is a lost history: there is no recovery path, by
+  design.
+- `watch` follows one folder per process; `machine` follows the
+  folders in its config file in one process, always with the default
+  per-folder stores (there is no --store in machine mode). Either
+  way the process has to be running for changes to be captured live.
+  A fresh scan on startup picks up anything that changed while it
+  was off, but states that came and went in between are gone.
 - The web UI binds to localhost and has no authentication, because it
   is meant for the machine the folder is on. Do not expose it.
 - Windows and macOS are verified by CI on GitHub's runners (release
@@ -447,7 +595,7 @@ cargo test
 cargo run --release --bin eval
 ```
 
-The code is a small library (store, capture, diff, watch, semantic,
-prose, web) with a thin CLI on top, so the capture engine can be tested
-without the watcher. The web UI is rendered by the binary itself: no
-frontend build step, no assets on disk.
+The code is a small library (store, chunk, capture, diff, watch,
+machine, semantic, prose, web) with a thin CLI on top, so the capture
+engine can be tested without the watcher. The web UI is rendered by
+the binary itself: no frontend build step, no assets on disk.

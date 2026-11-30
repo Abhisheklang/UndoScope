@@ -13,7 +13,8 @@ const USAGE: &str = "\
 undoscope: local file history
 
 usage:
-  undoscope watch <folder> [--store <dir>]
+  undoscope watch <folder> [--store <dir>] [--encrypt]
+  undoscope machine <config> [--port <n>] [--encrypt]
   undoscope serve [--store <dir>] [--port <n>]
   undoscope timeline [<path>] [--store <dir>] [--limit <n>]
   undoscope search [<text>] [--kind <kind>] [--store <dir>] [--limit <n>]
@@ -24,7 +25,15 @@ usage:
   undoscope stats [--store <dir>]
 
 serve opens the web UI on http://127.0.0.1:<port> (default 7878),
-localhost only. rewind takes a unix time in milliseconds or a UTC
+localhost only. machine watches every folder listed in the config
+file (one folder per line, # starts a comment) in one process, each
+with its own store, and serves the web UI across all of them, with a
+switcher at the top of every page. --encrypt on watch or machine
+creates passphrase-protected stores: chunk contents are encrypted at
+rest, the index is not. The passphrase is read from the
+UNDOSCOPE_PASSPHRASE environment variable when it is set, and
+prompted for otherwise; opening an encrypted store asks the same
+way. rewind takes a unix time in milliseconds or a UTC
 time like 2026-11-30T14:25. prune removes old versions by age, by
 store size, or both; the latest version of a file is always kept.
 search finds versions whose content contains the text, and events
@@ -37,6 +46,7 @@ Times are UTC.";
 
 struct Args {
     store: Option<PathBuf>,
+    encrypt: bool,
     kind: Option<String>,
     version: Option<i64>,
     limit: i64,
@@ -50,6 +60,7 @@ struct Args {
 fn parse_args(rest: &[String]) -> Result<Args, String> {
     let mut args = Args {
         store: None,
+        encrypt: false,
         kind: None,
         version: None,
         limit: 30,
@@ -62,6 +73,9 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
+            "--encrypt" => {
+                args.encrypt = true;
+            }
             "--store" => {
                 i += 1;
                 args.store = rest.get(i).map(PathBuf::from);
@@ -119,10 +133,33 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
     Ok(args)
 }
 
-fn default_store_for(root: &Path) -> PathBuf {
-    let key = blake3::hash(root.to_string_lossy().as_bytes()).to_hex();
-    let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join(".undoscope").join(&key[..12])
+// The passphrase for an encrypted store comes from the environment
+// when it is set there (scripts, services), and from a prompt
+// otherwise. The prompt reads a plain line; where echo matters, the
+// environment variable is the quiet route.
+fn passphrase() -> io::Result<String> {
+    if let Ok(p) = env::var("UNDOSCOPE_PASSPHRASE") {
+        return Ok(p);
+    }
+    eprint!("passphrase for the encrypted store: ");
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\n', '\r']).to_string())
+}
+
+// Every command opens its store through here, so the encryption
+// behaviour is the same everywhere: --encrypt creates a protected
+// store, and a store that is already protected asks for its
+// passphrase instead of failing with a format error.
+fn open_store(dir: &Path, create: bool, encrypt: bool) -> io::Result<Store> {
+    if encrypt {
+        return Store::open_encrypted(dir, true, &passphrase()?);
+    }
+    if Store::is_encrypted(dir) {
+        return Store::open_encrypted(dir, create, &passphrase()?);
+    }
+    Store::open(dir, create)
 }
 
 fn store_arg(args: &Args) -> Result<PathBuf, String> {
@@ -161,15 +198,46 @@ fn cmd_watch(args: Args) -> io::Result<()> {
     let canonical = root.canonicalize()?;
     let store_dir = match &args.store {
         Some(d) => d.clone(),
-        None => default_store_for(&canonical),
+        None => watch::default_store_for(&canonical),
     };
-    let mut store = Store::open(&store_dir, true)?;
+    let mut store = open_store(&store_dir, true, args.encrypt)?;
     watch::watch(&root, &mut store)
+}
+
+fn cmd_machine(args: Args) -> io::Result<()> {
+    let config = args.positional.first().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "machine needs a config file")
+    })?;
+    let roots = undoscope::machine::read_config(Path::new(config))?;
+    let mut spots = Vec::new();
+    for root in &roots {
+        if !root.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is not a folder", root.display()),
+            ));
+        }
+        let canonical = root.canonicalize()?;
+        let store_dir = watch::default_store_for(&canonical);
+        let mut store = open_store(&store_dir, true, args.encrypt)?;
+        spots.push(undoscope::web::StoreSpot {
+            dir: store_dir,
+            key: store.key(),
+            label: canonical.display().to_string(),
+        });
+        let thread_root = canonical.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = watch::watch(&thread_root, &mut store) {
+                eprintln!("undoscope: watching {} failed: {e}", thread_root.display());
+            }
+        });
+    }
+    undoscope::web::serve(spots, args.port)
 }
 
 fn cmd_timeline(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let store = Store::open(&store_dir, false)?;
+    let store = open_store(&store_dir, false, false)?;
     let versions = match args.positional.first() {
         Some(given) => {
             let rel = rel_of(&store, given);
@@ -218,7 +286,7 @@ fn cmd_timeline(args: Args) -> io::Result<()> {
 
 fn cmd_search(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let store = Store::open(&store_dir, false)?;
+    let store = open_store(&store_dir, false, false)?;
     let text = args.positional.first().map(|s| s.as_str());
     if text.is_none() && args.kind.is_none() {
         return Err(io::Error::new(
@@ -264,7 +332,7 @@ fn cmd_search(args: Args) -> io::Result<()> {
 
 fn cmd_restore(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let mut store = Store::open(&store_dir, false)?;
+    let mut store = open_store(&store_dir, false, false)?;
     let given = args
         .positional
         .first()
@@ -290,7 +358,7 @@ fn cmd_restore(args: Args) -> io::Result<()> {
 
 fn cmd_show(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let store = Store::open(&store_dir, false)?;
+    let store = open_store(&store_dir, false, false)?;
     let version_id = args
         .version
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "show needs --version <id>"))?;
@@ -299,7 +367,7 @@ fn cmd_show(args: Args) -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such version"))?;
     match &target.hash {
         Some(hash) => {
-            let bytes = store.read_blob(hash)?;
+            let bytes = store.read_content(hash)?;
             io::stdout().write_all(&bytes)?;
             Ok(())
         }
@@ -312,12 +380,25 @@ fn cmd_show(args: Args) -> io::Result<()> {
 
 fn cmd_serve(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    undoscope::web::serve(&store_dir, args.port)
+    // Unlock once here; the server keeps the key in memory and opens
+    // the store per request with it, so an encrypted store's UI works
+    // without asking for the passphrase on every page.
+    let store = open_store(&store_dir, false, false)?;
+    let label = store
+        .root()
+        .map(|r| r.display().to_string())
+        .unwrap_or_else(|_| store_dir.display().to_string());
+    let spot = undoscope::web::StoreSpot {
+        dir: store_dir,
+        key: store.key(),
+        label,
+    };
+    undoscope::web::serve(vec![spot], args.port)
 }
 
 fn cmd_rewind(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let mut store = Store::open(&store_dir, false)?;
+    let mut store = open_store(&store_dir, false, false)?;
     let at_raw = args
         .at
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rewind needs --at <time>"))?;
@@ -350,16 +431,16 @@ fn cmd_prune(args: Args) -> io::Result<()> {
             "prune needs at least one rule: --older-than-days <n> or --max-mb <n>",
         ));
     }
-    let mut store = Store::open(&store_dir, false)?;
+    let mut store = open_store(&store_dir, false, false)?;
     let older_than = args
         .older_than_days
         .map(|d| undoscope::store::now_millis() - d * 86_400_000);
     let cap = args.max_mb.map(|m| m * 1024 * 1024);
     let report = store.prune(older_than, cap)?;
     println!(
-        "pruned {} versions and {} blobs, freed {}",
+        "pruned {} versions and {} chunks, freed {}",
         report.versions_removed,
-        report.blobs_removed,
+        report.chunks_removed,
         human_bytes(report.bytes_freed)
     );
     Ok(())
@@ -367,7 +448,7 @@ fn cmd_prune(args: Args) -> io::Result<()> {
 
 fn cmd_stats(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let store = Store::open(&store_dir, false)?;
+    let store = open_store(&store_dir, false, false)?;
     let s = store.stats()?;
     let ratio = if s.stored_bytes > 0 {
         s.raw_bytes as f64 / s.stored_bytes as f64
@@ -381,7 +462,7 @@ fn cmd_stats(args: Args) -> io::Result<()> {
     };
     println!("files:         {}", s.files);
     println!("versions:      {}", s.versions);
-    println!("unique blobs:  {}", s.blobs);
+    println!("unique chunks: {}", s.chunks);
     println!("raw bytes:     {} ({})", s.raw_bytes, human_bytes(s.raw_bytes));
     println!(
         "stored bytes:  {} ({})",
@@ -414,6 +495,7 @@ fn main() -> ExitCode {
     };
     let result = match cmd {
         "watch" => cmd_watch(args),
+        "machine" => cmd_machine(args),
         "serve" => cmd_serve(args),
         "timeline" => cmd_timeline(args),
         "search" => cmd_search(args),
