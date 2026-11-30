@@ -43,13 +43,13 @@ jobs:
           path: ${{ matrix.asset }}
 
   # Both macOS architectures build in one job on one runner. This
-  # used to be two jobs on macos-latest; on release day the macOS
-  # queue cancelled queued jobs three runs in a row before a runner
-  # was ever assigned, so the macOS builds now share a single
-  # macos-14 runner instead of asking the queue for two.
+  # used to be two jobs; on release day GitHub's macOS arm64 queue
+  # was cancelling jobs before a runner was ever assigned ("not
+  # acquired by Runner of type hosted"), so the macOS builds now
+  # share a single runner instead of asking the queue for two.
   build-macos:
     name: build (macOS, both architectures)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
