@@ -233,6 +233,97 @@ pub fn scan_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
     Ok(count)
 }
 
+// What a folder rewind did, per file. started_at is the moment the
+// rewind began: rewinding to just before it is the undo of this rewind,
+// because every snapshot and post-rewind capture carries a later time.
+#[derive(Debug, Default)]
+pub struct RewindReport {
+    pub restored: usize, // files put back to an earlier state
+    pub removed: usize,  // files deleted because they did not exist yet then
+    pub unchanged: usize,
+    pub started_at: i64,
+}
+
+// Puts one file into the state a target version describes, assuming the
+// current state has already been snapshotted by the caller.
+fn apply_state(store: &Store, root: &Path, target: &crate::store::Version) -> io::Result<()> {
+    let abs = root.join(&target.path);
+    match &target.hash {
+        Some(hash) => {
+            let bytes = store.read_blob(hash)?;
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&abs, &bytes)?;
+        }
+        None => {
+            if abs.exists() {
+                fs::remove_file(&abs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Rewinds a whole folder to a moment in time: every recorded file goes
+// back to the newest version captured at or before that moment, and a
+// file with no version that far back is removed, because as far as the
+// history knows it did not exist yet. Files on disk that were never
+// recorded are left alone. Each file's current state is snapshotted
+// first, and the state the rewind leaves behind is recorded too, so
+// rewinding to just before the rewind started undoes it.
+pub fn rewind_folder(store: &mut Store, root: &Path, at_millis: i64) -> io::Result<RewindReport> {
+    let mut report = RewindReport {
+        started_at: now_millis(),
+        ..Default::default()
+    };
+    for path in store.all_paths()? {
+        let target = store.version_at(&path, at_millis)?;
+        let abs = root.join(&path);
+        match target {
+            Some(t) => {
+                capture_snapshot(store, root, &abs, t.hash.as_deref())?;
+                let current = match fs::read(&abs) {
+                    Ok(b) => Some(blake3::hash(&b).to_hex().to_string()),
+                    Err(_) => None,
+                };
+                if current == t.hash {
+                    report.unchanged += 1;
+                } else if t.hash.is_none() {
+                    apply_state(store, root, &t)?;
+                    report.removed += 1;
+                } else {
+                    apply_state(store, root, &t)?;
+                    report.restored += 1;
+                }
+                // Record the state the file is in now. Without this the
+                // newest version can be the pre-rewind snapshot (which,
+                // for a file that was absent, records an absence) while
+                // the file on disk holds the target content, and a prune
+                // would then treat the live content as an old version.
+                capture_path(store, root, &abs)?;
+            }
+            None => {
+                // No recorded state at that moment. If the file exists now
+                // and has history at all, it arrived later: snapshot, then
+                // remove. A file whose latest version is already a
+                // deletion needs nothing.
+                let latest = store.latest_version(&path)?;
+                let recorded = latest.map(|l| l.hash.is_some()).unwrap_or(false);
+                if abs.exists() && recorded {
+                    capture_snapshot(store, root, &abs, None)?;
+                    fs::remove_file(&abs)?;
+                    capture_path(store, root, &abs)?;
+                    report.removed += 1;
+                } else {
+                    report.unchanged += 1;
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
 // Restores one file to a recorded version. The current content is captured
 // first as a snapshot version, so restoring is never destructive: restoring
 // to that snapshot undoes the restore.

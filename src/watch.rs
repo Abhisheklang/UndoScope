@@ -75,6 +75,14 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
             Err(_) => {}
         }
 
+        // The pause flag lives in the store because the web UI, a
+        // separate process, is what flips it. While it is set, events
+        // are drained and dropped: nothing is recorded.
+        if store.is_paused() {
+            pending.clear();
+            continue;
+        }
+
         if !pending.is_empty() && last_event.elapsed() >= QUIET {
             let mut paths: Vec<PathBuf> = pending.drain().collect();
             paths.sort();

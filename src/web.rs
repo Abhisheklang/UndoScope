@@ -1,0 +1,705 @@
+use crate::capture;
+use crate::diff::{self, DiffLine};
+use crate::semantic;
+use crate::store::Store;
+use crate::timefmt::{fmt_ts, human_bytes};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::thread;
+
+// The web UI is served by the daemon itself, from the binary, with no
+// build step and no assets on disk: the stylesheet and every page are
+// rendered here. The HTTP layer is a small hand-rolled one on std::net.
+// This tool has exactly one user, on the same machine, so the server
+// binds to 127.0.0.1 only and keeps no sessions and no state of its own;
+// everything lives in the store it opens per request.
+
+const MAX_HEAD: usize = 64 * 1024;
+const MAX_BODY: usize = 64 * 1024;
+
+pub fn serve(store_dir: &Path, port: u16) -> io::Result<()> {
+    let store = Store::open(store_dir, false)?;
+    let root = store.root().unwrap_or_else(|_| PathBuf::from("(unknown)"));
+    drop(store);
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    println!(
+        "undoscope: web UI at http://127.0.0.1:{port}/ (folder {}, store {})",
+        root.display(),
+        store_dir.display()
+    );
+    println!("undoscope: listening on localhost only. Ctrl-C to stop");
+    for stream in listener.incoming() {
+        match stream {
+            Ok(s) => {
+                let dir = store_dir.to_path_buf();
+                thread::spawn(move || {
+                    let _ = handle(s, &dir);
+                });
+            }
+            Err(e) => eprintln!("undoscope: accept failed: {e}"),
+        }
+    }
+    Ok(())
+}
+
+struct Request {
+    method: String,
+    path: String,
+    query: Vec<(String, String)>,
+    form: Vec<(String, String)>,
+}
+
+fn handle(mut stream: TcpStream, store_dir: &Path) -> io::Result<()> {
+    let req = match read_request(&mut stream)? {
+        Some(r) => r,
+        None => return Ok(()),
+    };
+    let (status, body, ctype) = match route(&req, store_dir) {
+        Ok((body, ctype)) => (200, body, ctype),
+        Err((code, msg)) => (code, error_page(code, &msg), "text/html; charset=utf-8".to_string()),
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()
+}
+
+fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = find(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > MAX_HEAD {
+            return Ok(None);
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut lines = head.lines();
+    let first = lines.next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0).min(MAX_BODY);
+            }
+        }
+    }
+    let mut body = buf.split_off(head_end);
+    while body.len() < content_length {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+    let (path, query_str) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
+    Ok(Some(Request {
+        method,
+        path,
+        query: parse_pairs(&query_str),
+        form: parse_pairs(&String::from_utf8_lossy(&body)),
+    }))
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_pairs(s: &str) -> Vec<(String, String)> {
+    s.split('&')
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            Some((url_decode(k), url_decode(v)))
+        })
+        .collect()
+}
+
+fn get<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+type Reply = Result<(String, String), (u16, String)>;
+
+fn html(body: String) -> Reply {
+    Ok((body, "text/html; charset=utf-8".to_string()))
+}
+
+fn bad(msg: &str) -> Reply {
+    Err((400, msg.to_string()))
+}
+
+fn route(req: &Request, store_dir: &Path) -> Reply {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/style.css") => Ok((CSS.to_string(), "text/css; charset=utf-8".to_string())),
+        ("GET", "/") => home(req, store_dir),
+        ("GET", "/timeline") => timeline(req, store_dir),
+        ("GET", "/file") => file_page(req, store_dir),
+        ("GET", "/version") => version_page(req, store_dir),
+        ("GET", "/rewind") => rewind_form(req, store_dir),
+        ("POST", "/restore") => do_restore(req, store_dir),
+        ("POST", "/rewind") => do_rewind(req, store_dir),
+        ("POST", "/prune") => do_prune(req, store_dir),
+        ("POST", "/pause") => do_pause(req, store_dir),
+        _ => Err((404, "no such page".to_string())),
+    }
+}
+
+// The page frame every view shares: header with the folder path and the
+// main links, an optional notice line, then the view itself. The theme
+// script runs in the head so a stored choice is applied before paint.
+fn page(store: &Store, title: &str, notice: Option<&str>, body: &str) -> String {
+    let root = store
+        .root()
+        .map(|r| r.display().to_string())
+        .unwrap_or_else(|_| "(unknown folder)".to_string());
+    let paused = store.is_paused();
+    let pause_btn = if paused {
+        "<form method=\"post\" action=\"/pause\"><input type=\"hidden\" name=\"to\" value=\"0\"><button type=\"submit\">Resume capture</button></form>"
+    } else {
+        "<form method=\"post\" action=\"/pause\"><input type=\"hidden\" name=\"to\" value=\"1\"><button type=\"submit\">Pause capture</button></form>"
+    };
+    let notice_html = match notice {
+        Some(m) if !m.is_empty() => format!("<p class=\"notice\">{}</p>", esc(m)),
+        _ => String::new(),
+    };
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{} - UndoScope</title>\n<link rel=\"stylesheet\" href=\"/style.css\">\n<script>try{{var t=localStorage.getItem('undoscope-theme');if(t)document.documentElement.dataset.theme=t;}}catch(e){{}}</script>\n</head>\n<body>\n<header>\n<div class=\"head-in\">\n<a class=\"brand\" href=\"/\">UndoScope</a>\n<span class=\"root\">{}</span>\n<nav>\n<a href=\"/\">Files</a>\n<a href=\"/timeline\">Timeline</a>\n<a href=\"/rewind\">Rewind</a>\n<a href=\"/#retention\">Retention</a>\n</nav>\n{}\n<button type=\"button\" id=\"theme\">Theme</button>\n</div>\n</header>\n<main>\n{}\n{}\n</main>\n<script>document.getElementById('theme').addEventListener('click',function(){{var h=document.documentElement;var dark=h.dataset.theme==='dark'||(!h.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches);var next=dark?'light':'dark';h.dataset.theme=next;try{{localStorage.setItem('undoscope-theme',next);}}catch(e){{}}}});</script>\n</body>\n</html>",
+        esc(title),
+        esc(&root),
+        pause_btn,
+        notice_html,
+        body
+    )
+}
+
+fn error_page(code: u16, msg: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{code} - UndoScope</title><link rel=\"stylesheet\" href=\"/style.css\"></head><body><main><h1>{code}</h1><p>{}</p><p><a href=\"/\">Back to the file list</a></p></main></body></html>",
+        esc(msg)
+    )
+}
+
+fn open_ro(store_dir: &Path) -> Result<Store, (u16, String)> {
+    Store::open(store_dir, false).map_err(|e| (500, format!("cannot open the store: {e}")))
+}
+
+fn open_rw(store_dir: &Path) -> Result<Store, (u16, String)> {
+    Store::open(store_dir, true).map_err(|e| (500, format!("cannot open the store: {e}")))
+}
+
+fn events_html(store: &Store, version_id: i64) -> String {
+    let events = store.events_for_version(version_id).unwrap_or_default();
+    if events.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<ul class=\"events\">");
+    for ev in events {
+        if ev.kind == "file-created" || ev.kind == "file-deleted" {
+            continue;
+        }
+        out.push_str(&format!("<li>{}</li>", esc(&semantic::sentence(&ev))));
+    }
+    out.push_str("</ul>");
+    if out == "<ul class=\"events\"></ul>" {
+        String::new()
+    } else {
+        out
+    }
+}
+
+const CSS: &str = "\
+:root{
+  --bg:#fdfdfd; --surface:#f5f5f5; --text:#171717; --muted:#666666;
+  --border:#e5e5e5; --accent:#0891b2; --accent-text:#ffffff;
+  --add-bg:rgba(22,163,74,.10); --del-bg:rgba(220,38,38,.10);
+  --danger:#b91c1c;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme=\"light\"]){
+    --bg:#111111; --surface:#1a1a1a; --text:#ededed; --muted:#a1a1a1;
+    --border:#2e2e2e; --accent:#22d3ee; --accent-text:#082f38;
+    --add-bg:rgba(34,197,94,.13); --del-bg:rgba(248,113,113,.13);
+    --danger:#f87171;
+  }
+}
+:root[data-theme=\"dark\"]{
+  --bg:#111111; --surface:#1a1a1a; --text:#ededed; --muted:#a1a1a1;
+  --border:#2e2e2e; --accent:#22d3ee; --accent-text:#082f38;
+  --add-bg:rgba(34,197,94,.13); --del-bg:rgba(248,113,113,.13);
+  --danger:#f87171;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+  font:14px/1.5 -apple-system,\"Segoe UI\",Roboto,\"Helvetica Neue\",Arial,sans-serif;}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+header{border-bottom:1px solid var(--border)}
+.head-in{max-width:1080px;margin:0 auto;padding:12px 24px;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+.brand{font-size:16px;font-weight:600;color:var(--text)}
+.root{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;color:var(--muted)}
+nav{display:flex;gap:16px;margin-left:auto}
+nav a{color:var(--text)}
+header form{margin:0}
+main{max-width:1080px;margin:0 auto;padding:24px}
+h1{font-size:20px;font-weight:600;margin:0 0 16px}
+h2{font-size:16px;font-weight:600;margin:24px 0 8px}
+p{margin:8px 0}
+.muted{color:var(--muted)} .small{font-size:13px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+.notice{border:1px solid var(--border);background:var(--surface);border-radius:6px;padding:8px 12px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:8px;border-bottom:1px solid var(--border);vertical-align:top}
+th{font-weight:600;color:var(--muted);font-size:13px}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+.version{border-bottom:1px solid var(--border);padding:12px 0}
+.version .meta{display:flex;gap:12px;flex-wrap:wrap;align-items:baseline}
+.kind{font-weight:600}
+.events{margin:8px 0 0;padding-left:20px;color:var(--muted)}
+button,.btn{display:inline-block;border:1px solid var(--border);background:var(--bg);color:var(--text);
+  border-radius:6px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer}
+button.primary,.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text)}
+button.danger{color:var(--danger)}
+input,select{border:1px solid var(--border);background:var(--bg);color:var(--text);
+  border-radius:6px;padding:6px 8px;font:inherit;font-size:13px}
+label{display:block;margin:12px 0 4px;font-weight:600;font-size:13px}
+pre{border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;
+  font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--surface)}
+pre.diff{background:var(--bg);padding:8px 0}
+pre.diff div{padding:0 12px;white-space:pre}
+pre.diff .add{background:var(--add-bg)}
+pre.diff .del{background:var(--del-bg)}
+pre.diff .fold{color:var(--muted);text-align:center}
+.stats{display:flex;gap:24px;flex-wrap:wrap}
+.stats div{min-width:120px}
+.stats .n{font-size:20px;font-weight:600}
+";
+
+fn home(req: &Request, store_dir: &Path) -> Reply {
+    let store = open_ro(store_dir)?;
+    let stats = store.stats().map_err(|e| (500, e.to_string()))?;
+    let files = store.file_summaries().map_err(|e| (500, e.to_string()))?;
+    let paused = store.is_paused();
+    let ratio = if stats.stored_bytes > 0 {
+        stats.raw_bytes as f64 / stats.stored_bytes as f64
+    } else {
+        1.0
+    };
+    let mut body = String::new();
+    if paused {
+        body.push_str("<p class=\"notice\">Capture is paused. The watcher is running but recording nothing new. Resume it from the header.</p>");
+    }
+    body.push_str("<h1>Files</h1>");
+    body.push_str(&format!(
+        "<div class=\"stats\">\
+         <div><div class=\"n\">{}</div><div class=\"muted small\">files</div></div>\
+         <div><div class=\"n\">{}</div><div class=\"muted small\">versions</div></div>\
+         <div><div class=\"n\">{}</div><div class=\"muted small\">unique blobs</div></div>\
+         <div><div class=\"n\">{}</div><div class=\"muted small\">stored ({:.2}x dedup)</div></div>\
+         </div>",
+        stats.files,
+        stats.versions,
+        stats.blobs,
+        human_bytes(stats.stored_bytes),
+        ratio
+    ));
+    if files.is_empty() {
+        body.push_str("<p>No files recorded yet. The watcher adds them as they change.</p>");
+    } else {
+        body.push_str("<table><tr><th>Path</th><th>Latest change</th><th class=\"num\">Versions</th><th class=\"num\">Size</th></tr>");
+        for f in &files {
+            body.push_str(&format!(
+                "<tr><td class=\"mono\"><a href=\"/file?path={}\">{}</a></td><td>{} <span class=\"muted small\">{}</span></td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                url_encode(&f.path),
+                esc(&f.path),
+                esc(&f.latest_kind),
+                esc(&fmt_ts(f.latest_at)),
+                f.versions,
+                human_bytes(f.latest_size)
+            ));
+        }
+        body.push_str("</table>");
+    }
+    body.push_str(
+        "<h2 id=\"retention\">Retention</h2>\
+         <p class=\"muted\">Pruning removes old versions and the blobs only they used. \
+         The latest version of every file is always kept, whatever the rules say. \
+         Leave a field empty to switch that rule off.</p>\
+         <form method=\"post\" action=\"/prune\">\
+         <label for=\"days\">Remove versions older than (days)</label>\
+         <input id=\"days\" name=\"days\" type=\"number\" min=\"0\" step=\"1\">\
+         <label for=\"maxmb\">Keep the store under (MB)</label>\
+         <input id=\"maxmb\" name=\"maxmb\" type=\"number\" min=\"0\" step=\"1\">\
+         <p><button type=\"submit\" class=\"danger\">Prune</button></p></form>",
+    );
+    html(page(&store, "Files", get(&req.query, "msg"), &body))
+}
+
+fn timeline(req: &Request, store_dir: &Path) -> Reply {
+    let store = open_ro(store_dir)?;
+    let versions = store
+        .recent_versions(None, 100)
+        .map_err(|e| (500, e.to_string()))?;
+    let mut body = String::from("<h1>Timeline</h1>");
+    if versions.is_empty() {
+        body.push_str("<p>No versions recorded yet.</p>");
+    }
+    for v in &versions {
+        let counts = match (v.lines_added, v.lines_removed) {
+            (Some(a), Some(r)) => format!(" <span class=\"muted\">+{a} -{r}</span>"),
+            _ => String::new(),
+        };
+        body.push_str(&format!(
+            "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><span class=\"kind\">{}</span><a class=\"mono\" href=\"/version?id={}\">{}</a><span class=\"muted\">{}</span>{}</div>{}</div>",
+            esc(&fmt_ts(v.captured_at)),
+            esc(&v.kind),
+            v.id,
+            esc(&v.path),
+            human_bytes(v.size),
+            counts,
+            events_html(&store, v.id)
+        ));
+    }
+    html(page(&store, "Timeline", get(&req.query, "msg"), &body))
+}
+
+fn file_page(req: &Request, store_dir: &Path) -> Reply {
+    let store = open_ro(store_dir)?;
+    let path = get(&req.query, "path").unwrap_or("");
+    if path.is_empty() {
+        return bad("the file page needs a path");
+    }
+    let versions = store.versions_for(path).map_err(|e| (500, e.to_string()))?;
+    let mut body = format!("<h1 class=\"mono\">{}</h1>", esc(path));
+    if versions.is_empty() {
+        body.push_str("<p>No versions recorded for this file.</p>");
+    }
+    for v in &versions {
+        body.push_str(&format!(
+            "<div class=\"version\"><div class=\"meta\"><span class=\"muted mono\">{}</span><span class=\"kind\">{}</span><span class=\"muted\">version #{}</span><span class=\"muted\">{}</span><a href=\"/version?id={}\">View</a></div>{}</div>",
+            esc(&fmt_ts(v.captured_at)),
+            esc(&v.kind),
+            v.id,
+            human_bytes(v.size),
+            v.id,
+            events_html(&store, v.id)
+        ));
+    }
+    html(page(&store, path, get(&req.query, "msg"), &body))
+}
+
+fn version_page(req: &Request, store_dir: &Path) -> Reply {
+    let store = open_ro(store_dir)?;
+    let id: i64 = get(&req.query, "id")
+        .and_then(|s| s.parse().ok())
+        .ok_or((400, "the version page needs a numeric id".to_string()))?;
+    let v = store
+        .version_by_id(id)
+        .map_err(|e| (500, e.to_string()))?
+        .ok_or((404, "no such version".to_string()))?;
+    let history = store.versions_for(&v.path).map_err(|e| (500, e.to_string()))?;
+    let prev = history
+        .iter()
+        .filter(|o| o.id < v.id)
+        .max_by_key(|o| o.id);
+
+    let mut body = format!(
+        "<h1 class=\"mono\">{}</h1><p class=\"muted\">Version #{} - {} - {} - {}</p>",
+        esc(&v.path),
+        v.id,
+        esc(&v.kind),
+        esc(&fmt_ts(v.captured_at)),
+        human_bytes(v.size)
+    );
+    let ev = events_html(&store, v.id);
+    if !ev.is_empty() {
+        body.push_str(&format!("<h2>What changed</h2>{ev}"));
+    }
+    // The diff against the previous version, when both sides have text.
+    match (&v.hash, prev.and_then(|p| p.hash.as_ref())) {
+        (Some(new_h), Some(old_h)) => {
+            let old = store.read_blob(old_h).unwrap_or_default();
+            let new = store.read_blob(new_h).unwrap_or_default();
+            if let Some(lines) = diff::unified(&old, &new) {
+                body.push_str("<h2>Diff against the previous version</h2><pre class=\"diff\">");
+                for line in lines {
+                    match line {
+                        DiffLine::Added(t) => {
+                            body.push_str(&format!("<div class=\"add\">+ {}</div>", esc(&t)))
+                        }
+                        DiffLine::Removed(t) => {
+                            body.push_str(&format!("<div class=\"del\">- {}</div>", esc(&t)))
+                        }
+                        DiffLine::Fold => {
+                            body.push_str("<div class=\"fold\">...</div>")
+                        }
+                        DiffLine::Context(t) => {
+                            body.push_str(&format!("<div>  {}</div>", esc(&t)))
+                        }
+                    }
+                }
+                body.push_str("</pre>");
+            }
+        }
+        (Some(_), None) => {
+            body.push_str("<p class=\"muted\">This is the first recorded version of the file, so there is nothing to diff against.</p>")
+        }
+        _ => {}
+    }
+    match &v.hash {
+        Some(h) => {
+            let bytes = store.read_blob(h).map_err(|e| (500, e.to_string()))?;
+            match std::str::from_utf8(&bytes) {
+                Ok(text) if bytes.len() <= 8 * 1024 * 1024 => {
+                    body.push_str(&format!("<h2>Content</h2><pre>{}</pre>", esc(text)));
+                }
+                _ => body.push_str(&format!(
+                    "<p class=\"muted\">This version is binary ({}), so it is stored and restorable but not shown.</p>",
+                    human_bytes(bytes.len() as i64)
+                )),
+            }
+        }
+        None => body.push_str("<p>This version records a deletion: the file did not exist at this point.</p>"),
+    }
+    body.push_str(&format!(
+        "<h2>Restore</h2><p>Restoring puts this file back to this version. The state it is in now is captured as a snapshot version first, so this restore can itself be undone.</p>\
+         <form method=\"post\" action=\"/restore\"><input type=\"hidden\" name=\"version\" value=\"{}\"><button type=\"submit\" class=\"primary\">Restore this version</button></form>",
+        v.id
+    ));
+    html(page(&store, &v.path, get(&req.query, "msg"), &body))
+}
+
+fn rewind_form(req: &Request, store_dir: &Path) -> Reply {
+    let store = open_ro(store_dir)?;
+    let now = fmt_ts(crate::store::now_millis()).replace(' ', "T");
+    let body = format!(
+        "<h1>Rewind the folder</h1>\
+         <p>Every recorded file goes back to the newest version captured at or before the moment you pick. \
+         A file with no version that far back is removed, because as far as the history knows it did not exist yet. \
+         Files that were never recorded are left alone.</p>\
+         <p>Before anything changes, the current state of every file is captured as a snapshot version, \
+         and the result page names the moment to rewind to if you want this rewind undone.</p>\
+         <form method=\"post\" action=\"/rewind\">\
+         <label for=\"at\">Rewind to (UTC)</label>\
+         <input id=\"at\" name=\"at\" type=\"datetime-local\" step=\"1\" value=\"{now}\">\
+         <p><button type=\"submit\" class=\"primary\">Rewind</button></p></form>"
+    );
+    html(page(&store, "Rewind", get(&req.query, "msg"), &body))
+}
+
+fn redirect(to: &str) -> Reply {
+    // The tiny server has no redirect status handling of its own, so a
+    // confirmation page with the link does the job and shows the result.
+    html(format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0; url={}\"><title>UndoScope</title></head><body><p><a href=\"{}\">Continue</a></p></body></html>",
+        esc(to),
+        esc(to)
+    ))
+}
+
+fn do_restore(req: &Request, store_dir: &Path) -> Reply {
+    let mut store = open_rw(store_dir)?;
+    let id: i64 = get(&req.form, "version")
+        .and_then(|s| s.parse().ok())
+        .ok_or((400, "restore needs a version id".to_string()))?;
+    if store.version_by_id(id).map_err(|e| (500, e.to_string()))?.is_none() {
+        return Err((404, "no such version".to_string()));
+    }
+    let path = capture::restore_version(&mut store, id).map_err(|e| (500, e.to_string()))?;
+    redirect(&format!(
+        "/file?path={}&msg={}",
+        url_encode(&path),
+        url_encode(&format!("Restored {path} to version {id}. The state before the restore was captured as a snapshot."))
+    ))
+}
+
+fn do_rewind(req: &Request, store_dir: &Path) -> Reply {
+    let mut store = open_rw(store_dir)?;
+    let at_raw = get(&req.form, "at").unwrap_or("");
+    let at = parse_moment(at_raw).ok_or((400, "the rewind time could not be read".to_string()))?;
+    let root = store.root().map_err(|e| (500, e.to_string()))?;
+    let report = capture::rewind_folder(&mut store, &root, at).map_err(|e| (500, e.to_string()))?;
+    let undo_at = report.started_at - 1;
+    let body = format!(
+        "<h1>Rewound to {}</h1><p>{} files restored, {} removed, {} already there.</p>\
+         <p>The state before this rewind was captured as snapshot versions. \
+         Rewinding to just before this rewind began ({}) undoes it.</p>\
+         <form method=\"post\" action=\"/rewind\"><input type=\"hidden\" name=\"at\" value=\"{}\">\
+         <button type=\"submit\">Undo this rewind</button></form>\
+         <p><a href=\"/timeline\">See the timeline</a></p>",
+        esc(&fmt_ts(at)),
+        report.restored,
+        report.removed,
+        report.unchanged,
+        esc(&fmt_ts(undo_at)),
+        undo_at
+    );
+    html(page(&store, "Rewound", None, &body))
+}
+
+fn do_prune(req: &Request, store_dir: &Path) -> Reply {
+    let mut store = open_rw(store_dir)?;
+    let days: Option<i64> = get(&req.form, "days")
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| s.parse().ok());
+    let max_mb: Option<i64> = get(&req.form, "maxmb")
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| s.parse().ok());
+    if days.is_none() && max_mb.is_none() {
+        return bad("set at least one retention rule: an age in days, or a size cap in MB");
+    }
+    let older_than = days.map(|d| crate::store::now_millis() - d * 86_400_000);
+    let cap = max_mb.map(|m| m * 1024 * 1024);
+    let report = store.prune(older_than, cap).map_err(|e| (500, e.to_string()))?;
+    redirect(&format!(
+        "/?msg={}",
+        url_encode(&format!(
+            "Pruned {} versions and {} blobs, freeing {}.",
+            report.versions_removed,
+            report.blobs_removed,
+            human_bytes(report.bytes_freed)
+        ))
+    ))
+}
+
+fn do_pause(req: &Request, store_dir: &Path) -> Reply {
+    let mut store = open_rw(store_dir)?;
+    let to = get(&req.form, "to").unwrap_or("0") == "1";
+    store.set_paused(to).map_err(|e| (500, e.to_string()))?;
+    redirect(if to {
+        "/?msg=Capture%20paused"
+    } else {
+        "/?msg=Capture%20resumed"
+    })
+}
+
+// Reads the moment a rewind form sends: either raw unix millis, or the
+// datetime-local shape YYYY-MM-DDTHH:MM with optional seconds, as UTC.
+pub fn parse_moment(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        return s.parse().ok();
+    }
+    let (date, time) = s.split_once(['T', ' '])?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    let mut t = time.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let min: i64 = t.next()?.parse().ok()?;
+    let sec: i64 = t.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let days = days_from_civil(year, month, day);
+    Some(((days * 86_400 + hour * 3600 + min * 60 + sec) * 1000) as i64)
+}
+
+// The inverse of the civil-from-days conversion in timefmt.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moment_parsing_round_trips() {
+        // 2026-11-30 00:00:00 UTC, the same anchor timefmt tests against.
+        assert_eq!(parse_moment("1795996800000"), Some(1_795_996_800_000));
+        assert_eq!(parse_moment("2026-11-30T00:00"), Some(1_795_996_800_000));
+        assert_eq!(
+            parse_moment("2026-11-30T00:00:05"),
+            Some(1_795_996_805_000)
+        );
+        assert_eq!(parse_moment("not a date"), None);
+    }
+
+    #[test]
+    fn decoding_and_escaping() {
+        assert_eq!(url_decode("a%20b+c%2Fd"), "a b c/d");
+        assert_eq!(esc("<a & \"b\">"), "&lt;a &amp; &quot;b&quot;&gt;");
+    }
+}
