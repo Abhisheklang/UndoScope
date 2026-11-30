@@ -202,20 +202,23 @@ Three ways, in the order most people will want them:
   that works today.
 - Release binaries: a workflow builds one binary per platform
   (Linux x86_64, Windows x86_64, macOS arm64 and macOS x86_64) on
-  every version tag and attaches them to a GitHub release. The v1.2
-  tags have not produced a published release yet: GitHub's macOS
-  arm64 runners spent release day cancelling queued jobs before a
-  runner was ever assigned, and the publish step waits for all four
+  every version tag and attaches them to a GitHub release. No tag
+  has produced a published release yet, the v2.0.0 tag included:
+  GitHub's macOS runners keep cancelling queued jobs before a
+  runner is ever assigned, and the publish step waits for all four
   binaries. The Linux and Windows binaries from those runs are on
   the workflow run pages as artifacts, and the full story is in the
-  v1.2 gate notes below. When a release is published, note the
-  binaries are unsigned: macOS wants a right-click and Open the
+  v1.2 and v2.0 gate notes below. When a release is published, note
+  the binaries are unsigned: macOS wants a right-click and Open the
   first time, and Windows may show its SmartScreen prompt.
 - What is verified where: Linux is the development platform and is
   verified end to end by hand. Windows and macOS are verified by CI
   on real runners (GitHub Actions windows-latest and macos-latest):
   the release build, the full test suite and the semantic eval run
-  there on every push. That is not the same as a long soak on a
+  there on every push. Windows was green for v2.0; the v2.0 macOS
+  job never got a runner (the v2.0 gate notes have the run ids), so
+  macOS verification currently stands on the v1.2 runs of largely
+  the same platform code. That is not the same as a long soak on a
   physical machine, and the honest limits below say so.
 
 ## Usage
@@ -337,6 +340,22 @@ exactly that.
   byte in each run.
 - Semantic eval unchanged: code 40 of 40, prose 18 of 18, cross-file
   12 of 12, 100% precision and recall, re-run against the v2.0 code.
+- Platforms: CI for the v2.0 code (run 46426035969) went green on
+  Ubuntu and Windows with every step executed (release build, the
+  64 tests, the eval). The macOS job in that run was cancelled by
+  GitHub in the queue with zero steps executed: no macOS runner was
+  ever assigned, the same capacity problem described under v1.2
+  below. The platform-specific code (the watcher, the sweep) is the
+  code that went green on macOS in v1.2's CI and is unchanged, but
+  that is an argument, not a result: for the v2.0 code itself,
+  macOS CI did not run.
+- Release: the v2.0.0 tag is cut and its workflow ran (run
+  46426609807). The Linux and Windows binaries built; the macOS
+  build job sat in the queue unassigned, and because the workflow
+  publishes only when all four binaries exist, no release has been
+  published. The workflow stays armed: the next tag cut once GitHub
+  assigns macOS runners again publishes the release with no further
+  changes here.
 
 ### v1.2 (2026-11-30)
 
