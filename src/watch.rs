@@ -1,6 +1,6 @@
 use crate::capture::{
     builtin_skip_dir, capture_path, cross_file_moves, rel_string, scan_tree, scan_tree_ids,
-    sweep_tree, Outcome,
+    sweep_changes, sweep_tree, Outcome,
 };
 use crate::store::Store;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -168,12 +168,27 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
 
         // The periodic sweep. Events are the fast path; this is what
         // recovers the paths whose events never arrived or whose one
-        // capture attempt failed at the wrong moment.
+        // capture attempt failed at the wrong moment. Its captures
+        // print the same per-file lines the event path prints, so the
+        // output shows what the sweep saw, not only that it ran.
         if last_sweep.elapsed() >= SWEEP {
             last_sweep = Instant::now();
-            match sweep_tree(store, &root) {
-                Ok(0) => {}
-                Ok(n) => println!("undoscope: sweep picked up {n} change(s) the events missed"),
+            match sweep_changes(store, &root) {
+                Ok(changes) => {
+                    for (rel, deleted) in &changes {
+                        if *deleted {
+                            println!("captured {rel} (deleted)");
+                        } else {
+                            println!("captured {rel}");
+                        }
+                    }
+                    if !changes.is_empty() {
+                        println!(
+                            "undoscope: sweep picked up {} change(s) the events missed",
+                            changes.len()
+                        );
+                    }
+                }
                 Err(e) => eprintln!("undoscope: sweep failed: {e}"),
             }
         }

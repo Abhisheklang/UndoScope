@@ -531,6 +531,14 @@ fn unchanged_since(abs: &Path, latest: &FileSummary) -> bool {
 // the check goes through the full capture path, which hashes the
 // content and decides for sure.
 pub fn sweep_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
+    Ok(sweep_changes(store, root)?.len())
+}
+
+// The sweep itself, naming what it captured: each change it records,
+// as (recorded path, was a deletion). The watcher prints these so a
+// sweep capture is as visible in its output as an event capture; the
+// count alone used to leave it silent about which files it had seen.
+pub fn sweep_changes(store: &mut Store, root: &Path) -> io::Result<Vec<(String, bool)>> {
     let store_dir = store.dir().to_path_buf();
     let latest: HashMap<String, FileSummary> = store
         .file_summaries()?
@@ -539,7 +547,7 @@ pub fn sweep_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
         .collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut batch: Vec<i64> = Vec::new();
-    let mut count = 0;
+    let mut changes: Vec<(String, bool)> = Vec::new();
     for entry in build_walker(root, &store_dir) {
         let entry = match entry {
             Ok(e) => e,
@@ -559,7 +567,7 @@ pub fn sweep_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
             }
         }
         if let Outcome::Captured(id) = capture_path(store, root, abs)? {
-            count += 1;
+            changes.push((rel, false));
             batch.push(id);
         }
     }
@@ -573,13 +581,13 @@ pub fn sweep_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
         let abs = root.join(path);
         if !abs.exists() {
             if let Outcome::Deleted(id) = capture_path(store, root, &abs)? {
-                count += 1;
+                changes.push((path.clone(), true));
                 batch.push(id);
             }
         }
     }
     cross_file_moves(store, &batch)?;
-    Ok(count)
+    Ok(changes)
 }
 
 // What a folder rewind did, per file. started_at is the moment the
@@ -727,6 +735,116 @@ pub fn rewind_folder(store: &mut Store, root: &Path, at_millis: i64) -> io::Resu
         }
     }
     Ok(report)
+}
+
+// The events between two contents of one file, named by the same
+// engines that name a captured version's changes: the semantic
+// engine for code, the prose engine for Markdown and text.
+pub fn events_between(path: &str, old: &[u8], new: &[u8]) -> Vec<semantic::SemEvent> {
+    if prose::is_prose(path) {
+        prose::analyze_prose(path, old, new)
+    } else {
+        semantic::analyze(path, old, new)
+    }
+}
+
+// What a restore would do, worked out without writing anything: the
+// version it would restore, what the file holds on disk now (None
+// when it is not there, or is a symlink, which a restore replaces
+// rather than reads through), and what the version holds (None when
+// the version records a deletion).
+#[derive(Debug)]
+pub struct RestorePreview {
+    pub version: crate::store::Version,
+    pub current: Option<Vec<u8>>,
+    pub target: Option<Vec<u8>>,
+}
+
+pub fn restore_preview(store: &Store, version_id: i64) -> io::Result<RestorePreview> {
+    let root = store.root()?;
+    let version = store
+        .version_by_id(version_id)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such version"))?;
+    let abs = target_path(&root, &version.path)?;
+    let is_link = fs::symlink_metadata(&abs)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let current = if is_link { None } else { fs::read(&abs).ok() };
+    let target = match &version.hash {
+        Some(hash) => Some(store.read_content(hash)?),
+        None => None,
+    };
+    Ok(RestorePreview {
+        version,
+        current,
+        target,
+    })
+}
+
+// Two versions of one file, side by side: their contents and the
+// events between them. The pair is validated in plain words, because
+// both the CLI and the web UI show the message as it comes back.
+#[derive(Debug)]
+pub struct Comparison {
+    pub from: crate::store::Version,
+    pub to: crate::store::Version,
+    pub old: Option<Vec<u8>>,
+    pub new: Option<Vec<u8>>,
+    pub events: Vec<semantic::SemEvent>,
+}
+
+pub fn compare_versions(
+    store: &Store,
+    path: &str,
+    from_id: i64,
+    to_id: i64,
+) -> io::Result<Comparison> {
+    let plain = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    let from = store
+        .version_by_id(from_id)?
+        .ok_or_else(|| plain(format!("there is no version {from_id}")))?;
+    let to = store
+        .version_by_id(to_id)?
+        .ok_or_else(|| plain(format!("there is no version {to_id}")))?;
+    if from.path != path || to.path != path {
+        return Err(plain(format!(
+            "versions {from_id} and {to_id} are not both versions of {path}"
+        )));
+    }
+    if from.id == to.id {
+        return Err(plain("pick two different versions to compare".to_string()));
+    }
+    if from.id > to.id {
+        return Err(plain(format!(
+            "version {from_id} is newer than version {to_id}; swap them to compare in the order they happened"
+        )));
+    }
+    let old = match &from.hash {
+        Some(hash) => Some(store.read_content(hash)?),
+        None => None,
+    };
+    let new = match &to.hash {
+        Some(hash) => Some(store.read_content(hash)?),
+        None => None,
+    };
+    // A deletion on either side compares as the empty content: what
+    // appeared from nothing, or what went back to nothing.
+    let events = if old.is_none() && new.is_none() {
+        Vec::new()
+    } else {
+        events_between(
+            path,
+            old.as_deref().unwrap_or(&[]),
+            new.as_deref().unwrap_or(&[]),
+        )
+    };
+    Ok(Comparison {
+        from,
+        to,
+        old,
+        new,
+        events,
+    })
 }
 
 // Restores one file to a recorded version. The current content is captured
