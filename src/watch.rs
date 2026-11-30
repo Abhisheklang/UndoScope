@@ -1,6 +1,6 @@
 use crate::capture::{
     builtin_skip_dir, capture_path, cross_file_moves, rel_string, scan_tree, scan_tree_ids,
-    sweep_tree, Outcome,
+    sweep_changes, sweep_tree, Outcome,
 };
 use crate::store::Store;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -21,6 +21,19 @@ const TICK: Duration = Duration::from_millis(100);
 // staying dropped for long; the sweep itself is stat-only on files
 // that have not changed, so running it this often is cheap.
 const SWEEP: Duration = Duration::from_secs(30);
+
+// A recorded path on its way to the terminal. A file name is data
+// the folder's owner did not necessarily choose (a checkout, an
+// archive, a shared drive can all plant one), and a name holding a
+// newline or an escape sequence would otherwise print as log lines
+// the watcher never wrote, or as control codes in the user's
+// terminal. Control characters print as the replacement character;
+// the name in the index is untouched.
+fn printable(rel: &str) -> String {
+    rel.chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
+}
 
 fn build_matcher(root: &Path) -> Gitignore {
     let mut builder = GitignoreBuilder::new(root);
@@ -148,17 +161,20 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
                     Ok(Outcome::Captured(id)) => {
                         batch.push(id);
                         if let Some(rel) = rel_string(&root, &path) {
-                            println!("captured {rel}");
+                            println!("captured {}", printable(&rel));
                         }
                     }
                     Ok(Outcome::Deleted(id)) => {
                         batch.push(id);
                         if let Some(rel) = rel_string(&root, &path) {
-                            println!("captured {rel} (deleted)");
+                            println!("captured {} (deleted)", printable(&rel));
                         }
                     }
                     Ok(Outcome::Unchanged) => {}
-                    Err(e) => eprintln!("undoscope: capture failed for {}: {e}", path.display()),
+                    Err(e) => eprintln!(
+                        "undoscope: capture failed for {}: {e}",
+                        printable(&path.display().to_string())
+                    ),
                 }
             }
             if let Err(e) = cross_file_moves(store, &batch) {
@@ -168,14 +184,44 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
 
         // The periodic sweep. Events are the fast path; this is what
         // recovers the paths whose events never arrived or whose one
-        // capture attempt failed at the wrong moment.
+        // capture attempt failed at the wrong moment. Its captures
+        // print the same per-file lines the event path prints, so the
+        // output shows what the sweep saw, not only that it ran.
         if last_sweep.elapsed() >= SWEEP {
             last_sweep = Instant::now();
-            match sweep_tree(store, &root) {
-                Ok(0) => {}
-                Ok(n) => println!("undoscope: sweep picked up {n} change(s) the events missed"),
+            match sweep_changes(store, &root) {
+                Ok(changes) => {
+                    for (rel, deleted) in &changes {
+                        if *deleted {
+                            println!("captured {} (deleted)", printable(rel));
+                        } else {
+                            println!("captured {}", printable(rel));
+                        }
+                    }
+                    if !changes.is_empty() {
+                        println!(
+                            "undoscope: sweep picked up {} change(s) the events missed",
+                            changes.len()
+                        );
+                    }
+                }
                 Err(e) => eprintln!("undoscope: sweep failed: {e}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printed_paths_cannot_forge_log_lines() {
+        // A planted file name with a newline in it printed, before
+        // this, as a second log line in the watcher's own words,
+        // and an escape sequence reached the terminal raw.
+        assert_eq!(printable("evil\ncaptured planted.txt (deleted)"), "evil\u{fffd}captured planted.txt (deleted)");
+        assert_eq!(printable("red\u{1b}[31mname.txt"), "red\u{fffd}[31mname.txt");
+        assert_eq!(printable("plain name.txt"), "plain name.txt");
     }
 }

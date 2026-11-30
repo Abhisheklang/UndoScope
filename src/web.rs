@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::thread;
+use std::time::Duration;
 
 // The web UI is served by the daemon itself, from the binary, with no
 // build step and no assets on disk: the stylesheet and every page are
@@ -22,6 +23,10 @@ use std::thread;
 
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 64 * 1024;
+// A request that does not arrive within this window is not a browser
+// being slow; it is a connection being held open. Dropping it frees
+// the thread that serves it.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 // One store the server fronts: where it lives, the key if it is an
 // encrypted store unlocked at startup, and the label the switcher
@@ -68,9 +73,13 @@ struct Request {
     path: String,
     query: Vec<(String, String)>,
     form: Vec<(String, String)>,
+    host: Option<String>,
+    origin: Option<String>,
+    referer: Option<String>,
 }
 
 fn handle(mut stream: TcpStream, spots: &[StoreSpot]) -> io::Result<()> {
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let req = match read_request(&mut stream)? {
         Some(r) => r,
         None => return Ok(()),
@@ -111,10 +120,20 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let mut content_length = 0usize;
+    let mut host = None;
+    let mut origin = None;
+    let mut referer = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
             if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0).min(MAX_BODY);
+                content_length = value.parse().unwrap_or(0).min(MAX_BODY);
+            } else if name.trim().eq_ignore_ascii_case("host") {
+                host = Some(value.to_string());
+            } else if name.trim().eq_ignore_ascii_case("origin") {
+                origin = Some(value.to_string());
+            } else if name.trim().eq_ignore_ascii_case("referer") {
+                referer = Some(value.to_string());
             }
         }
     }
@@ -136,6 +155,9 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         path,
         query: parse_pairs(&query_str),
         form: parse_pairs(&String::from_utf8_lossy(&body)),
+        host,
+        origin,
+        referer,
     }))
 }
 
@@ -248,7 +270,61 @@ fn with_sel(sel: usize, url: &str) -> String {
     }
 }
 
+// Is this Host-style authority (a name, a name with a port, a
+// bracketed IPv6 with a port) a loopback one?
+fn loopback_authority(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    let host = if let Some(rest) = v.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        match v.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => v.as_str(),
+        }
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+// An Origin or Referer value: a URL whose authority must be
+// loopback. Anything unparseable is foreign, including the literal
+// "null" a sandboxed frame sends as its Origin.
+fn loopback_origin(value: &str) -> bool {
+    let Some((_, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    loopback_authority(authority)
+}
+
 fn route(req: &Request, spots: &[StoreSpot]) -> Reply {
+    // The UI has no accounts and no tokens by design, so its defence
+    // is that only this machine can talk to it, and binding to
+    // 127.0.0.1 is not the whole of that. A page on any site can POST
+    // a form to a loopback address without a preflight, and the
+    // server would act on it while the user is merely browsing. And
+    // a domain the user visits can be resolved to 127.0.0.1, after
+    // which the browser happily reads these pages for that domain's
+    // scripts. So: the Host must be a loopback name, which is what
+    // stops the rebinding, and a POST must carry a loopback Origin
+    // (or Referer, for a client that sends only that), which is what
+    // stops the form post. Local tools send neither header and are
+    // left alone; a browser always sends both.
+    if let Some(host) = &req.host {
+        if !loopback_authority(host) {
+            return Err((403, "this UI only answers to loopback hosts".to_string()));
+        }
+    }
+    if req.method == "POST" {
+        let source = req.origin.as_deref().or(req.referer.as_deref());
+        if let Some(source) = source {
+            if !loopback_origin(source) {
+                return Err((
+                    403,
+                    "this UI only takes posts from its own pages".to_string(),
+                ));
+            }
+        }
+    }
     let sel = get(&req.query, "s")
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&i| i < spots.len())
@@ -260,8 +336,12 @@ fn route(req: &Request, spots: &[StoreSpot]) -> Reply {
         ("GET", "/search") => search_page(req, spots, sel),
         ("GET", "/file") => file_page(req, spots, sel),
         ("GET", "/version") => version_page(req, spots, sel),
+        ("GET", "/restore-preview") => restore_preview_page(req, spots, sel),
+        ("GET", "/compare") => compare_page(req, spots, sel),
         ("GET", "/rewind") => rewind_form(req, spots, sel),
         ("POST", "/restore") => do_restore(req, spots, sel),
+        ("POST", "/pin") => do_pin(req, spots, sel, true),
+        ("POST", "/unpin") => do_pin(req, spots, sel, false),
         ("POST", "/rewind") => do_rewind(req, spots, sel),
         ("POST", "/prune") => do_prune(req, spots, sel),
         ("POST", "/pause") => do_pause(req, spots, sel),
@@ -342,6 +422,52 @@ fn open_ro(spot: &StoreSpot) -> Result<Store, (u16, String)> {
 
 fn open_rw(spot: &StoreSpot) -> Result<Store, (u16, String)> {
     open_spot(spot, true)
+}
+
+// A folded line diff as page markup, or nothing when either side is
+// not plausible text. Shared by the version page, the restore
+// preview and the compare page, which all show the same shape.
+fn diff_html(old: &[u8], new: &[u8]) -> String {
+    let Some(lines) = diff::unified(old, new) else {
+        return String::new();
+    };
+    let mut out = String::from("<pre class=\"diff\">");
+    for line in lines {
+        match line {
+            DiffLine::Added(t) => {
+                out.push_str(&format!("<div class=\"add\">+ {}</div>", esc(&t)))
+            }
+            DiffLine::Removed(t) => {
+                out.push_str(&format!("<div class=\"del\">- {}</div>", esc(&t)))
+            }
+            DiffLine::Fold => out.push_str("<div class=\"fold\">...</div>"),
+            DiffLine::Context(t) => {
+                out.push_str(&format!("<div>  {}</div>", esc(&t)))
+            }
+        }
+    }
+    out.push_str("</pre>");
+    out
+}
+
+// Events computed between two contents (a preview, a comparison),
+// rendered the way recorded events are.
+fn events_between_html(path: &str, old: &[u8], new: &[u8]) -> String {
+    let events = capture::events_between(path, old, new);
+    let mut out = String::new();
+    for ev in &events {
+        if ev.kind == "file-created" || ev.kind == "file-deleted" {
+            continue;
+        }
+        if out.is_empty() {
+            out.push_str("<ul class=\"events\">");
+        }
+        out.push_str(&format!("<li>{}</li>", esc(&semantic::sentence(ev))));
+    }
+    if !out.is_empty() {
+        out.push_str("</ul>");
+    }
+    out
 }
 
 fn events_html(store: &Store, version_id: i64) -> String {
@@ -468,14 +594,36 @@ fn home(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     } else {
         body.push_str("<table><tr><th>Path</th><th>Latest change</th><th class=\"num\">Versions</th><th class=\"num\">Size</th></tr>");
         for f in &files {
+            let pin = if f.pinned {
+                " <span class=\"muted small\">pinned</span>"
+            } else {
+                ""
+            };
             body.push_str(&format!(
-                "<tr><td class=\"mono\"><a href=\"{}\">{}</a></td><td>{} <span class=\"muted small\">{}</span></td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                "<tr><td class=\"mono\"><a href=\"{}\">{}</a>{}</td><td>{} <span class=\"muted small\">{}</span></td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
                 esc(&with_sel(sel, &format!("/file?path={}", url_encode(&f.path)))),
                 esc(&f.path),
+                pin,
                 esc(&f.latest_kind),
                 esc(&fmt_ts(f.latest_at)),
                 f.versions,
                 human_bytes(f.latest_size)
+            ));
+        }
+        body.push_str("</table>");
+    }
+    // Named moments, the labels a rewind can be aimed at. They are
+    // recorded from the command line (undoscope moment <name>) and
+    // offered as targets on the rewind page.
+    let moments = store.moments().map_err(|e| (500, e.to_string()))?;
+    if !moments.is_empty() {
+        body.push_str("<h2>Moments</h2><table><tr><th>Name</th><th>Recorded</th><th></th></tr>");
+        for (name, at) in &moments {
+            body.push_str(&format!(
+                "<tr><td>{}</td><td class=\"muted mono\">{}</td><td><a href=\"{}\">Rewind</a></td></tr>",
+                esc(name),
+                esc(&fmt_ts(*at)),
+                esc(&with_sel(sel, "/rewind"))
             ));
         }
         body.push_str("</table>");
@@ -498,12 +646,50 @@ fn home(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
 
 fn timeline(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     let store = open_ro(&spots[sel])?;
-    let versions = store
-        .recent_versions(None, 100)
-        .map_err(|e| (500, e.to_string()))?;
-    let mut body = String::from("<h1>Timeline</h1>");
+    // The kind filter narrows the timeline to the versions carrying
+    // an event of one kind, the same data search --kind lists. The
+    // select offers the kinds this store actually holds.
+    let kind = get(&req.query, "kind").unwrap_or("");
+    let versions = if kind.is_empty() {
+        store
+            .recent_versions(None, 100)
+            .map_err(|e| (500, e.to_string()))?
+    } else {
+        store
+            .versions_with_event_kind(kind, 100)
+            .map_err(|e| (500, e.to_string()))?
+    };
+    let kinds = store.event_kinds().map_err(|e| (500, e.to_string()))?;
+    let mut options = String::from("<option value=\"\">all kinds</option>");
+    for k in &kinds {
+        let selected = if k == kind { " selected" } else { "" };
+        options.push_str(&format!(
+            "<option value=\"{}\"{selected}>{}</option>",
+            esc(k),
+            esc(k)
+        ));
+    }
+    let sel_field = if sel > 0 {
+        format!("<input type=\"hidden\" name=\"s\" value=\"{sel}\">")
+    } else {
+        String::new()
+    };
+    let mut body = format!(
+        "<h1>Timeline</h1>\
+         <form method=\"get\" action=\"/timeline\">{sel_field}\
+         <label for=\"kind\">Show only versions with an event of this kind</label>\
+         <select id=\"kind\" name=\"kind\">{options}</select>\
+         <p><button type=\"submit\">Filter</button></p></form>"
+    );
     if versions.is_empty() {
-        body.push_str("<p>No versions recorded yet.</p>");
+        if kind.is_empty() {
+            body.push_str("<p>No versions recorded yet.</p>");
+        } else {
+            body.push_str(&format!(
+                "<p>No versions carry a {} event.</p>",
+                esc(kind)
+            ));
+        }
     }
     for v in &versions {
         let counts = match (v.lines_added, v.lines_removed) {
@@ -629,6 +815,49 @@ fn file_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     let mut body = format!("<h1 class=\"mono\">{}</h1>", esc(path));
     if versions.is_empty() {
         body.push_str("<p>No versions recorded for this file.</p>");
+    } else {
+        // A pinned file keeps its whole history through every prune.
+        // The button says which state the file is in and offers the
+        // other one.
+        let pinned = store.is_pinned(path).map_err(|e| (500, e.to_string()))?;
+        let (action, label, note) = if pinned {
+            ("/unpin", "Unpin this file", "This file is pinned: prune keeps its whole history.")
+        } else {
+            ("/pin", "Pin this file", "Pinning protects this file's whole history from prune.")
+        };
+        body.push_str(&format!(
+            "<p class=\"muted\">{note}</p><form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"path\" value=\"{}\"><button type=\"submit\">{label}</button></form>",
+            esc(&with_sel(sel, action)),
+            esc(path)
+        ));
+        if versions.len() >= 2 {
+            // Compare any two versions, oldest in the from seat. A
+            // GET form replaces the action's query string, so the
+            // path and the store selection ride as hidden fields.
+            let sel_field = if sel > 0 {
+                format!("<input type=\"hidden\" name=\"s\" value=\"{sel}\">")
+            } else {
+                String::new()
+            };
+            let mut options = String::new();
+            for v in &versions {
+                options.push_str(&format!(
+                    "<option value=\"{}\">version #{} - {} - {}</option>",
+                    v.id,
+                    v.id,
+                    esc(&v.kind),
+                    esc(&fmt_ts(v.captured_at))
+                ));
+            }
+            body.push_str(&format!(
+                "<h2>Compare two versions</h2>\
+                 <form method=\"get\" action=\"/compare\">{sel_field}<input type=\"hidden\" name=\"path\" value=\"{}\">\
+                 <label for=\"from\">From</label><select id=\"from\" name=\"from\">{options}</select>\
+                 <label for=\"to\">To</label><select id=\"to\" name=\"to\">{options}</select>\
+                 <p><button type=\"submit\">Compare</button></p></form>",
+                esc(path)
+            ));
+        }
     }
     for v in &versions {
         body.push_str(&format!(
@@ -676,25 +905,10 @@ fn version_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
         (Some(new_h), Some(old_h)) => {
             let old = store.read_content(old_h).unwrap_or_default();
             let new = store.read_content(new_h).unwrap_or_default();
-            if let Some(lines) = diff::unified(&old, &new) {
-                body.push_str("<h2>Diff against the previous version</h2><pre class=\"diff\">");
-                for line in lines {
-                    match line {
-                        DiffLine::Added(t) => {
-                            body.push_str(&format!("<div class=\"add\">+ {}</div>", esc(&t)))
-                        }
-                        DiffLine::Removed(t) => {
-                            body.push_str(&format!("<div class=\"del\">- {}</div>", esc(&t)))
-                        }
-                        DiffLine::Fold => {
-                            body.push_str("<div class=\"fold\">...</div>")
-                        }
-                        DiffLine::Context(t) => {
-                            body.push_str(&format!("<div>  {}</div>", esc(&t)))
-                        }
-                    }
-                }
-                body.push_str("</pre>");
+            let rendered = diff_html(&old, &new);
+            if !rendered.is_empty() {
+                body.push_str("<h2>Diff against the previous version</h2>");
+                body.push_str(&rendered);
             }
         }
         (Some(_), None) => {
@@ -717,18 +931,165 @@ fn version_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
         }
         None => body.push_str("<p>This version records a deletion: the file did not exist at this point.</p>"),
     }
+    // The restore button leads to a preview, not to the restore
+    // itself: the preview shows exactly what would change and asks
+    // for a confirmation, and only that confirmation posts here. A
+    // GET form replaces the action's query string with its own
+    // fields, so the store selection rides along as a hidden field.
+    let sel_field = if sel > 0 {
+        format!("<input type=\"hidden\" name=\"s\" value=\"{sel}\">")
+    } else {
+        String::new()
+    };
     body.push_str(&format!(
-        "<h2>Restore</h2><p>Restoring puts this file back to this version. The state it is in now is captured as a snapshot version first, so this restore can itself be undone.</p>\
-         <form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><button type=\"submit\" class=\"primary\">Restore this version</button></form>",
-        esc(&with_sel(sel, "/restore")),
+        "<h2>Restore</h2><p>Restoring puts this file back to this version. The state it is in now is captured as a snapshot version first, so this restore can itself be undone. Nothing is written until you have seen the preview and confirmed it.</p>\
+         <form method=\"get\" action=\"/restore-preview\">{sel_field}<input type=\"hidden\" name=\"version\" value=\"{}\"><button type=\"submit\" class=\"primary\">Preview this restore</button></form>",
         v.id
     ));
     html(page(spots, sel, &store, &v.path, get(&req.query, "msg"), &body))
 }
 
+fn restore_preview_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let store = open_ro(&spots[sel])?;
+    let id: i64 = get(&req.query, "version")
+        .and_then(|s| s.parse().ok())
+        .ok_or((400, "the restore preview needs a numeric version id".to_string()))?;
+    if store.version_by_id(id).map_err(|e| (500, e.to_string()))?.is_none() {
+        return Err((404, "no such version".to_string()));
+    }
+    let preview = capture::restore_preview(&store, id).map_err(|e| (500, e.to_string()))?;
+    let v = &preview.version;
+    let mut body = format!(
+        "<h1 class=\"mono\">{}</h1><p class=\"muted\">Restore preview: version #{} - {} - {}</p>",
+        esc(&v.path),
+        v.id,
+        esc(&v.kind),
+        esc(&fmt_ts(v.captured_at))
+    );
+    let unchanged = matches!(
+        (&preview.current, &preview.target),
+        (Some(cur), Some(tgt)) if cur == tgt
+    ) || matches!((&preview.current, &preview.target), (None, None));
+    match (&preview.current, &preview.target) {
+        (Some(cur), Some(tgt)) if cur != tgt => {
+            body.push_str("<h2>What would change</h2>");
+            body.push_str(&events_between_html(&v.path, cur, tgt));
+            body.push_str(&diff_html(cur, tgt));
+        }
+        (None, Some(tgt)) => {
+            body.push_str(&format!(
+                "<p>The file is not on disk now. Restoring creates it with {} of content.</p>",
+                human_bytes(tgt.len() as i64)
+            ));
+            body.push_str(&events_between_html(&v.path, &[], tgt));
+            body.push_str(&diff_html(&[], tgt));
+        }
+        (Some(_), None) => {
+            body.push_str("<p>This version records a deletion. Restoring removes the file.</p>");
+        }
+        _ => {}
+    }
+    if unchanged {
+        body.push_str("<p>The file is already in the state this version records, so restoring it changes nothing.</p>");
+    } else {
+        body.push_str(&format!(
+            "<p>The state the file is in now is captured as a snapshot version first, so this restore can itself be undone.</p>\
+             <form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"version\" value=\"{}\"><button type=\"submit\" class=\"primary\">Restore this version</button></form>",
+            esc(&with_sel(sel, "/restore")),
+            v.id
+        ));
+    }
+    body.push_str(&format!(
+        "<p><a href=\"{}\">Back to the version</a></p>",
+        esc(&with_sel(sel, &format!("/version?id={}", v.id)))
+    ));
+    html(page(spots, sel, &store, &v.path, get(&req.query, "msg"), &body))
+}
+
+fn compare_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
+    let store = open_ro(&spots[sel])?;
+    let path = get(&req.query, "path").unwrap_or("");
+    let from: i64 = get(&req.query, "from")
+        .and_then(|s| s.parse().ok())
+        .ok_or((400, "the compare page needs a from version id".to_string()))?;
+    let to: i64 = get(&req.query, "to")
+        .and_then(|s| s.parse().ok())
+        .ok_or((400, "the compare page needs a to version id".to_string()))?;
+    let cmp = match capture::compare_versions(&store, path, from, to) {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => return bad(&e.to_string()),
+        Err(e) => return Err((500, e.to_string())),
+    };
+    let mut body = format!(
+        "<h1 class=\"mono\">{}</h1><p class=\"muted\">Version #{} ({}) to version #{} ({})</p>",
+        esc(path),
+        cmp.from.id,
+        esc(&fmt_ts(cmp.from.captured_at)),
+        cmp.to.id,
+        esc(&fmt_ts(cmp.to.captured_at))
+    );
+    if cmp.old.is_none() {
+        body.push_str(&format!(
+            "<p class=\"muted\">Version #{} records a deletion: the file did not exist then.</p>",
+            cmp.from.id
+        ));
+    }
+    if cmp.new.is_none() {
+        body.push_str(&format!(
+            "<p class=\"muted\">Version #{} records a deletion: the file did not exist then.</p>",
+            cmp.to.id
+        ));
+    }
+    let mut events = String::new();
+    for ev in &cmp.events {
+        if ev.kind == "file-created" || ev.kind == "file-deleted" {
+            continue;
+        }
+        if events.is_empty() {
+            events.push_str("<h2>What changed</h2><ul class=\"events\">");
+        }
+        events.push_str(&format!("<li>{}</li>", esc(&semantic::sentence(ev))));
+    }
+    if !events.is_empty() {
+        events.push_str("</ul>");
+        body.push_str(&events);
+    }
+    let rendered = diff_html(
+        cmp.old.as_deref().unwrap_or(&[]),
+        cmp.new.as_deref().unwrap_or(&[]),
+    );
+    if !rendered.is_empty() {
+        body.push_str("<h2>Diff</h2>");
+        body.push_str(&rendered);
+    }
+    body.push_str(&format!(
+        "<p><a href=\"{}\">Back to the file</a></p>",
+        esc(&with_sel(sel, &format!("/file?path={}", url_encode(path))))
+    ));
+    html(page(spots, sel, &store, path, get(&req.query, "msg"), &body))
+}
+
 fn rewind_form(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     let store = open_ro(&spots[sel])?;
     let now = fmt_ts(crate::store::now_millis()).replace(' ', "T");
+    // Saved moments are offered as targets next to the clock: picking
+    // one sends its name, and the name is resolved against the index
+    // when the form lands, never trusted as a time by itself.
+    let moments = store.moments().map_err(|e| (500, e.to_string()))?;
+    let moment_field = if moments.is_empty() {
+        String::new()
+    } else {
+        let mut options = String::from("<option value=\"\">use the time below</option>");
+        for (name, at) in &moments {
+            options.push_str(&format!(
+                "<option value=\"{}\">{} - {}</option>",
+                esc(name),
+                esc(name),
+                esc(&fmt_ts(*at))
+            ));
+        }
+        format!("<label for=\"moment\">Or a saved moment</label><select id=\"moment\" name=\"moment\">{options}</select>")
+    };
     let body = format!(
         "<h1>Rewind the folder</h1>\
          <p>Every recorded file goes back to the newest version captured at or before the moment you pick. \
@@ -736,7 +1097,7 @@ fn rewind_form(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
          Files that were never recorded are left alone.</p>\
          <p>Before anything changes, the current state of every file is captured as a snapshot version, \
          and the result page names the moment to rewind to if you want this rewind undone.</p>\
-         <form method=\"post\" action=\"{}\">\
+         <form method=\"post\" action=\"{}\">{moment_field}\
          <label for=\"at\">Rewind to (UTC)</label>\
          <input id=\"at\" name=\"at\" type=\"datetime-local\" step=\"1\" value=\"{now}\">\
          <p><button type=\"submit\" class=\"primary\">Rewind</button></p></form>",
@@ -776,8 +1137,18 @@ fn do_restore(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
 
 fn do_rewind(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     let mut store = open_rw(&spots[sel])?;
-    let at_raw = get(&req.form, "at").unwrap_or("");
-    let at = parse_moment(at_raw).ok_or((400, "the rewind time could not be read".to_string()))?;
+    // A picked moment resolves by name against the index; the time
+    // field is used only when no moment was picked.
+    let moment = get(&req.form, "moment").unwrap_or("");
+    let at = if !moment.is_empty() {
+        store
+            .moment_at(moment)
+            .map_err(|e| (500, e.to_string()))?
+            .ok_or((400, format!("no moment is named '{moment}'")))?
+    } else {
+        let at_raw = get(&req.form, "at").unwrap_or("");
+        parse_moment(at_raw).ok_or((400, "the rewind time could not be read".to_string()))?
+    };
     let root = store.root().map_err(|e| (500, e.to_string()))?;
     let report = capture::rewind_folder(&mut store, &root, at).map_err(|e| (500, e.to_string()))?;
     let undo_at = report.started_at - 1;
@@ -814,16 +1185,48 @@ fn do_prune(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     let older_than = days.map(|d| crate::store::now_millis() - d * 86_400_000);
     let cap = max_mb.map(|m| m * 1024 * 1024);
     let report = store.prune(older_than, cap).map_err(|e| (500, e.to_string()))?;
+    let kept = if report.kept_pinned > 0 {
+        format!(
+            " Kept {} versions because their files are pinned.",
+            report.kept_pinned
+        )
+    } else {
+        String::new()
+    };
     redirect(&with_sel(
         sel,
         &format!(
             "/?msg={}",
             url_encode(&format!(
-                "Pruned {} versions and {} chunks, freeing {}.",
+                "Pruned {} versions and {} chunks, freeing {}.{}",
                 report.versions_removed,
                 report.chunks_removed,
-                human_bytes(report.bytes_freed)
+                human_bytes(report.bytes_freed),
+                kept
             ))
+        ),
+    ))
+}
+
+fn do_pin(req: &Request, spots: &[StoreSpot], sel: usize, pinned: bool) -> Reply {
+    let mut store = open_rw(&spots[sel])?;
+    // The path is a form value and stays data: it is only ever an
+    // index key here, never a filesystem path.
+    let path = get(&req.form, "path").unwrap_or("");
+    if path.is_empty() || store.versions_for(path).map_err(|e| (500, e.to_string()))?.is_empty() {
+        return Err((404, "no recorded file at that path".to_string()));
+    }
+    store.set_pinned(path, pinned).map_err(|e| (500, e.to_string()))?;
+    redirect(&with_sel(
+        sel,
+        &format!(
+            "/file?path={}&msg={}",
+            url_encode(path),
+            url_encode(if pinned {
+                "Pinned. Prune will keep this file's whole history."
+            } else {
+                "Unpinned. Prune may remove this file's old versions again."
+            })
         ),
     ))
 }

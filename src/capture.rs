@@ -6,7 +6,7 @@ use ignore::{Walk, WalkBuilder};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
@@ -35,6 +35,16 @@ pub fn capture_path(store: &mut Store, root: &Path, abs: &Path) -> io::Result<Ou
         Some(r) => r,
         None => return Ok(Outcome::Unchanged),
     };
+    // A symlink is not a file in the folder. The tree walk skips
+    // them, but the watcher hands event paths straight here, and
+    // following one would pull the link target's contents into the
+    // history even though they live outside the watched folder.
+    if fs::symlink_metadata(abs)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Ok(Outcome::Unchanged);
+    }
     let prev = store.latest_version(&rel)?;
 
     if !abs.exists() {
@@ -364,6 +374,14 @@ pub fn capture_snapshot(
         Some(r) => r,
         None => return Ok(()),
     };
+    // A symlink has no state of its own to snapshot; what it points
+    // at lives outside the folder and is not this file's content.
+    if fs::symlink_metadata(abs)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
     let prev = store.latest_version(&rel)?;
     if !abs.exists() {
         if target_hash.is_some() {
@@ -513,6 +531,14 @@ fn unchanged_since(abs: &Path, latest: &FileSummary) -> bool {
 // the check goes through the full capture path, which hashes the
 // content and decides for sure.
 pub fn sweep_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
+    Ok(sweep_changes(store, root)?.len())
+}
+
+// The sweep itself, naming what it captured: each change it records,
+// as (recorded path, was a deletion). The watcher prints these so a
+// sweep capture is as visible in its output as an event capture; the
+// count alone used to leave it silent about which files it had seen.
+pub fn sweep_changes(store: &mut Store, root: &Path) -> io::Result<Vec<(String, bool)>> {
     let store_dir = store.dir().to_path_buf();
     let latest: HashMap<String, FileSummary> = store
         .file_summaries()?
@@ -521,7 +547,7 @@ pub fn sweep_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
         .collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut batch: Vec<i64> = Vec::new();
-    let mut count = 0;
+    let mut changes: Vec<(String, bool)> = Vec::new();
     for entry in build_walker(root, &store_dir) {
         let entry = match entry {
             Ok(e) => e,
@@ -541,7 +567,7 @@ pub fn sweep_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
             }
         }
         if let Outcome::Captured(id) = capture_path(store, root, abs)? {
-            count += 1;
+            changes.push((rel, false));
             batch.push(id);
         }
     }
@@ -555,13 +581,13 @@ pub fn sweep_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
         let abs = root.join(path);
         if !abs.exists() {
             if let Outcome::Deleted(id) = capture_path(store, root, &abs)? {
-                count += 1;
+                changes.push((path.clone(), true));
                 batch.push(id);
             }
         }
     }
     cross_file_moves(store, &batch)?;
-    Ok(count)
+    Ok(changes)
 }
 
 // What a folder rewind did, per file. started_at is the moment the
@@ -575,17 +601,73 @@ pub struct RewindReport {
     pub started_at: i64,
 }
 
+// The on-disk path a recorded file maps to, with the escapes closed
+// off. Recorded paths are relative by construction, but the index is
+// only a file: a store made by someone else can name absolute paths
+// or .. segments, and a folder can gain a symlink where a directory
+// used to be. Neither may turn a restore or a rewind into a write or
+// a deletion outside the watched folder.
+fn target_path(root: &Path, rel: &str) -> io::Result<PathBuf> {
+    let escapes = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the recorded path {rel} would land outside the watched folder"),
+        )
+    };
+    let mut abs = root.to_path_buf();
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(part) => {
+                parts.push(part);
+                abs.push(part);
+            }
+            Component::CurDir => {}
+            _ => return Err(escapes()),
+        }
+    }
+    if parts.is_empty() {
+        return Err(escapes());
+    }
+    // A parent that already exists must be a real directory: writing
+    // through a symlinked one leaves the folder just the same.
+    let mut cur = root.to_path_buf();
+    for part in &parts[..parts.len() - 1] {
+        cur.push(part);
+        if let Ok(md) = fs::symlink_metadata(&cur) {
+            if md.file_type().is_symlink() {
+                return Err(escapes());
+            }
+        }
+    }
+    Ok(abs)
+}
+
+// Writes a file's restored content. If the path itself has become a
+// symlink, the link is replaced by a real file: the content lands
+// where the history says the file is, never through the link into
+// whatever it points at.
+fn write_restored(abs: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = abs.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::symlink_metadata(abs)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        fs::remove_file(abs)?;
+    }
+    fs::write(abs, bytes)
+}
+
 // Puts one file into the state a target version describes, assuming the
 // current state has already been snapshotted by the caller.
 fn apply_state(store: &Store, root: &Path, target: &crate::store::Version) -> io::Result<()> {
-    let abs = root.join(&target.path);
+    let abs = target_path(root, &target.path)?;
     match &target.hash {
         Some(hash) => {
             let bytes = store.read_content(hash)?;
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&abs, &bytes)?;
+            write_restored(&abs, &bytes)?;
         }
         None => {
             if abs.exists() {
@@ -610,7 +692,7 @@ pub fn rewind_folder(store: &mut Store, root: &Path, at_millis: i64) -> io::Resu
     };
     for path in store.all_paths()? {
         let target = store.version_at(&path, at_millis)?;
-        let abs = root.join(&path);
+        let abs = target_path(root, &path)?;
         match target {
             Some(t) => {
                 capture_snapshot(store, root, &abs, t.hash.as_deref())?;
@@ -655,6 +737,116 @@ pub fn rewind_folder(store: &mut Store, root: &Path, at_millis: i64) -> io::Resu
     Ok(report)
 }
 
+// The events between two contents of one file, named by the same
+// engines that name a captured version's changes: the semantic
+// engine for code, the prose engine for Markdown and text.
+pub fn events_between(path: &str, old: &[u8], new: &[u8]) -> Vec<semantic::SemEvent> {
+    if prose::is_prose(path) {
+        prose::analyze_prose(path, old, new)
+    } else {
+        semantic::analyze(path, old, new)
+    }
+}
+
+// What a restore would do, worked out without writing anything: the
+// version it would restore, what the file holds on disk now (None
+// when it is not there, or is a symlink, which a restore replaces
+// rather than reads through), and what the version holds (None when
+// the version records a deletion).
+#[derive(Debug)]
+pub struct RestorePreview {
+    pub version: crate::store::Version,
+    pub current: Option<Vec<u8>>,
+    pub target: Option<Vec<u8>>,
+}
+
+pub fn restore_preview(store: &Store, version_id: i64) -> io::Result<RestorePreview> {
+    let root = store.root()?;
+    let version = store
+        .version_by_id(version_id)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such version"))?;
+    let abs = target_path(&root, &version.path)?;
+    let is_link = fs::symlink_metadata(&abs)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let current = if is_link { None } else { fs::read(&abs).ok() };
+    let target = match &version.hash {
+        Some(hash) => Some(store.read_content(hash)?),
+        None => None,
+    };
+    Ok(RestorePreview {
+        version,
+        current,
+        target,
+    })
+}
+
+// Two versions of one file, side by side: their contents and the
+// events between them. The pair is validated in plain words, because
+// both the CLI and the web UI show the message as it comes back.
+#[derive(Debug)]
+pub struct Comparison {
+    pub from: crate::store::Version,
+    pub to: crate::store::Version,
+    pub old: Option<Vec<u8>>,
+    pub new: Option<Vec<u8>>,
+    pub events: Vec<semantic::SemEvent>,
+}
+
+pub fn compare_versions(
+    store: &Store,
+    path: &str,
+    from_id: i64,
+    to_id: i64,
+) -> io::Result<Comparison> {
+    let plain = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    let from = store
+        .version_by_id(from_id)?
+        .ok_or_else(|| plain(format!("there is no version {from_id}")))?;
+    let to = store
+        .version_by_id(to_id)?
+        .ok_or_else(|| plain(format!("there is no version {to_id}")))?;
+    if from.path != path || to.path != path {
+        return Err(plain(format!(
+            "versions {from_id} and {to_id} are not both versions of {path}"
+        )));
+    }
+    if from.id == to.id {
+        return Err(plain("pick two different versions to compare".to_string()));
+    }
+    if from.id > to.id {
+        return Err(plain(format!(
+            "version {from_id} is newer than version {to_id}; swap them to compare in the order they happened"
+        )));
+    }
+    let old = match &from.hash {
+        Some(hash) => Some(store.read_content(hash)?),
+        None => None,
+    };
+    let new = match &to.hash {
+        Some(hash) => Some(store.read_content(hash)?),
+        None => None,
+    };
+    // A deletion on either side compares as the empty content: what
+    // appeared from nothing, or what went back to nothing.
+    let events = if old.is_none() && new.is_none() {
+        Vec::new()
+    } else {
+        events_between(
+            path,
+            old.as_deref().unwrap_or(&[]),
+            new.as_deref().unwrap_or(&[]),
+        )
+    };
+    Ok(Comparison {
+        from,
+        to,
+        old,
+        new,
+        events,
+    })
+}
+
 // Restores one file to a recorded version. The current content is captured
 // first as a snapshot version, so restoring is never destructive: restoring
 // to that snapshot undoes the restore.
@@ -663,17 +855,14 @@ pub fn restore_version(store: &mut Store, version_id: i64) -> io::Result<String>
     let target = store
         .version_by_id(version_id)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such version"))?;
-    let abs: PathBuf = root.join(&target.path);
+    let abs = target_path(&root, &target.path)?;
 
     capture_snapshot(store, &root, &abs, target.hash.as_deref())?;
 
     match &target.hash {
         Some(hash) => {
             let bytes = store.read_content(hash)?;
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&abs, &bytes)?;
+            write_restored(&abs, &bytes)?;
         }
         None => {
             if abs.exists() {

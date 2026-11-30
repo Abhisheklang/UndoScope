@@ -38,7 +38,16 @@ fn chunked_content_reassembles_byte_for_byte() {
 
     let s = store.stats().unwrap();
     assert!(s.chunks > 10, "expected the content in many chunks, got {}", s.chunks);
-    assert_eq!(s.stored_bytes, data.len() as i64);
+    // Since v2.1 the chunks of a text this repetitive are stored
+    // compressed, so the store holds well under the raw size; what
+    // matters here is that it reads back whole, which is asserted
+    // above.
+    assert!(
+        s.stored_bytes < data.len() as i64,
+        "expected compression to shrink {} raw bytes, stored {}",
+        data.len(),
+        s.stored_bytes
+    );
 
     // Storing the same content again adds nothing.
     let again = store.put_content(&data).unwrap();

@@ -18,10 +18,16 @@ usage:
   undoscope serve [--store <dir>] [--port <n>]
   undoscope timeline [<path>] [--store <dir>] [--limit <n>]
   undoscope search [<text>] [--kind <kind>] [--store <dir>] [--limit <n>]
-  undoscope restore <path> --version <id> [--store <dir>]
+  undoscope restore <path> --version <id> [--dry-run] [--store <dir>]
   undoscope show <path> --version <id> [--store <dir>]
-  undoscope rewind --at <time> [--store <dir>]
+  undoscope diff <path> --from <id> --to <id> [--store <dir>]
+  undoscope rewind --at <time-or-moment> [--store <dir>]
+  undoscope moment <name> [--store <dir>]
+  undoscope moments [--store <dir>]
+  undoscope pin <path> [--store <dir>]
+  undoscope unpin <path> [--store <dir>]
   undoscope prune [--older-than-days <n>] [--max-mb <n>] [--store <dir>]
+  undoscope verify [--store <dir>]
   undoscope stats [--store <dir>]
 
 serve opens the web UI on http://127.0.0.1:<port> (default 7878),
@@ -33,10 +39,18 @@ creates passphrase-protected stores: chunk contents are encrypted at
 rest, the index is not. The passphrase is read from the
 UNDOSCOPE_PASSPHRASE environment variable when it is set, and
 prompted for otherwise; opening an encrypted store asks the same
-way. rewind takes a unix time in milliseconds or a UTC
-time like 2026-11-30T14:25. prune removes old versions by age, by
-store size, or both; the latest version of a file is always kept.
-search finds versions whose content contains the text, and events
+way. rewind takes a unix time in milliseconds, a UTC time like
+2026-11-30T14:25, or the name of a moment: moment <name> labels the
+current time, moments lists the labels, and rewind --at <name>
+goes back to one. restore --dry-run shows what a restore would
+change and writes nothing. diff compares any two versions of a
+file, in the order they happened. pin protects a file's whole
+history from prune; unpin lifts the protection. prune removes old
+versions by age, by store size, or both; the latest version of a
+file is always kept, and a pinned file keeps every version.
+verify re-reads every chunk in the store and checks the index
+against it, and fails if anything does not check out. search
+finds versions whose content contains the text, and events
 whose subject or detail mentions it; --kind lists events of one kind
 (function-renamed, heading-renamed, paragraph-edited, and the rest),
 with or without a text.
@@ -47,8 +61,11 @@ Times are UTC.";
 struct Args {
     store: Option<PathBuf>,
     encrypt: bool,
+    dry_run: bool,
     kind: Option<String>,
     version: Option<i64>,
+    from: Option<i64>,
+    to: Option<i64>,
     limit: i64,
     port: u16,
     at: Option<String>,
@@ -61,8 +78,11 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
     let mut args = Args {
         store: None,
         encrypt: false,
+        dry_run: false,
         kind: None,
         version: None,
+        from: None,
+        to: None,
         limit: 30,
         port: 7878,
         at: None,
@@ -75,6 +95,25 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
         match rest[i].as_str() {
             "--encrypt" => {
                 args.encrypt = true;
+            }
+            "--dry-run" => {
+                args.dry_run = true;
+            }
+            "--from" => {
+                i += 1;
+                args.from = Some(
+                    rest.get(i)
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .ok_or("--from needs a version id number")?,
+                );
+            }
+            "--to" => {
+                i += 1;
+                args.to = Some(
+                    rest.get(i)
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .ok_or("--to needs a version id number")?,
+                );
             }
             "--store" => {
                 i += 1;
@@ -259,7 +298,14 @@ fn cmd_timeline(args: Args) -> io::Result<()> {
             (Some(a), Some(r)) => format!("  +{a} -{r}"),
             _ => String::new(),
         };
-        let hash = v.hash.as_deref().map(|h| &h[..8]).unwrap_or("deleted");
+        // The first eight characters of the hash, or the whole of a
+        // shorter one: a crafted index can hold a hash of any length,
+        // and slicing past its end would panic the listing.
+        let hash = v
+            .hash
+            .as_deref()
+            .map(|h| h.get(..8).unwrap_or(h))
+            .unwrap_or("deleted");
         println!(
             "#{:<5} {}  {:<9} {:<40} {:>9}  {}{}",
             v.id,
@@ -330,6 +376,37 @@ fn cmd_search(args: Args) -> io::Result<()> {
     Ok(())
 }
 
+// A line diff for the terminal: the folded shape the web UI uses,
+// printed flat. Nothing at all when either side is not plausible
+// text, with a line saying so instead of a wall of bytes.
+fn print_diff(old: &[u8], new: &[u8]) {
+    use undoscope::diff::DiffLine;
+    match undoscope::diff::unified(old, new) {
+        Some(lines) => {
+            for line in lines {
+                match line {
+                    DiffLine::Added(t) => println!("+ {t}"),
+                    DiffLine::Removed(t) => println!("- {t}"),
+                    DiffLine::Context(t) => println!("  {t}"),
+                    DiffLine::Fold => println!("  ..."),
+                }
+            }
+        }
+        None => println!("(no line diff: the content is binary or too large)"),
+    }
+}
+
+// Events in the timeline's words, minus the two that only restate a
+// version's kind.
+fn print_events(events: &[semantic::SemEvent]) {
+    for ev in events {
+        if ev.kind == "file-created" || ev.kind == "file-deleted" {
+            continue;
+        }
+        println!("  {}", semantic::sentence(ev));
+    }
+}
+
 fn cmd_restore(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut store = open_store(&store_dir, false, false)?;
@@ -350,9 +427,80 @@ fn cmd_restore(args: Args) -> io::Result<()> {
             format!("version {version_id} belongs to {}, not {rel}", target.path),
         ));
     }
+    if args.dry_run {
+        let preview = capture::restore_preview(&store, version_id)?;
+        println!(
+            "restore preview: {} to version {} ({}, {})",
+            preview.version.path,
+            preview.version.id,
+            preview.version.kind,
+            fmt_ts(preview.version.captured_at)
+        );
+        match (&preview.current, &preview.target) {
+            (Some(cur), Some(tgt)) if cur == tgt => {
+                println!("the file already holds this version's content; nothing would change");
+            }
+            (Some(cur), Some(tgt)) => {
+                print_events(&capture::events_between(&preview.version.path, cur, tgt));
+                print_diff(cur, tgt);
+            }
+            (None, Some(tgt)) => {
+                println!(
+                    "the file is not on disk now; restoring creates it with {}",
+                    human_bytes(tgt.len() as i64)
+                );
+                print_events(&capture::events_between(&preview.version.path, &[], tgt));
+            }
+            (Some(_), None) => {
+                println!("this version records a deletion; restoring removes the file");
+            }
+            (None, None) => {
+                println!("the file is already absent, as this version records; nothing would change");
+            }
+        }
+        println!("nothing was written. Run restore without --dry-run to apply it");
+        return Ok(());
+    }
     let path = capture::restore_version(&mut store, version_id)?;
     println!("restored {path} to version {version_id}");
     println!("the state before this restore was captured as a snapshot version");
+    Ok(())
+}
+
+fn cmd_diff(args: Args) -> io::Result<()> {
+    let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let store = open_store(&store_dir, false, false)?;
+    let given = args
+        .positional
+        .first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "diff needs a path"))?;
+    let from = args
+        .from
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "diff needs --from <id>"))?;
+    let to = args
+        .to
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "diff needs --to <id>"))?;
+    let rel = rel_of(&store, given);
+    let cmp = capture::compare_versions(&store, &rel, from, to)?;
+    println!(
+        "{}: version {} ({}) to version {} ({})",
+        rel,
+        cmp.from.id,
+        fmt_ts(cmp.from.captured_at),
+        cmp.to.id,
+        fmt_ts(cmp.to.captured_at)
+    );
+    if cmp.old.is_none() {
+        println!("version {} records a deletion: the file did not exist then", cmp.from.id);
+    }
+    if cmp.new.is_none() {
+        println!("version {} records a deletion: the file did not exist then", cmp.to.id);
+    }
+    print_events(&cmp.events);
+    print_diff(
+        cmp.old.as_deref().unwrap_or(&[]),
+        cmp.new.as_deref().unwrap_or(&[]),
+    );
     Ok(())
 }
 
@@ -396,15 +544,102 @@ fn cmd_serve(args: Args) -> io::Result<()> {
     undoscope::web::serve(vec![spot], args.port)
 }
 
+fn cmd_moment(args: Args) -> io::Result<()> {
+    let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut store = open_store(&store_dir, false, false)?;
+    // The name is everything after the command, joined, so an
+    // unquoted multi-word label still lands as one name.
+    let name = args.positional.join(" ");
+    let name = name.trim();
+    if !undoscope::store::valid_moment_name(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a moment name is words, digits, spaces, - _ or ., up to 64 characters, and not just a number",
+        ));
+    }
+    let at = undoscope::store::now_millis();
+    store.add_moment(name, at)?;
+    println!("moment '{name}' recorded for {}", fmt_ts(at));
+    println!("rewind to it with: undoscope rewind --at \"{name}\"");
+    Ok(())
+}
+
+fn cmd_moments(args: Args) -> io::Result<()> {
+    let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let store = open_store(&store_dir, false, false)?;
+    let moments = store.moments()?;
+    if moments.is_empty() {
+        println!("no moments recorded");
+        return Ok(());
+    }
+    for (name, at) in moments {
+        println!("{:<24} {}", name, fmt_ts(at));
+    }
+    Ok(())
+}
+
+fn cmd_pin(args: Args, pinned: bool) -> io::Result<()> {
+    let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut store = open_store(&store_dir, false, false)?;
+    let given = args.positional.first().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            if pinned { "pin needs a path" } else { "unpin needs a path" },
+        )
+    })?;
+    let rel = rel_of(&store, given);
+    if store.latest_version(&rel)?.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no recorded file at {rel}"),
+        ));
+    }
+    store.set_pinned(&rel, pinned)?;
+    if pinned {
+        println!("pinned {rel}: prune will keep its whole history");
+    } else {
+        println!("unpinned {rel}: prune may remove its old versions again");
+    }
+    Ok(())
+}
+
+fn cmd_verify(args: Args) -> io::Result<()> {
+    let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let store = open_store(&store_dir, false, false)?;
+    let report = store.verify()?;
+    println!("chunks checked:   {}", report.chunks_checked);
+    println!("contents checked: {}", report.contents_checked);
+    if report.problems.is_empty() {
+        println!("problems:         none");
+        return Ok(());
+    }
+    println!("problems:         {}", report.problems.len());
+    for problem in &report.problems {
+        println!("  - {problem}");
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("verify found {} problem(s)", report.problems.len()),
+    ))
+}
+
 fn cmd_rewind(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut store = open_store(&store_dir, false, false)?;
     let at_raw = args
         .at
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rewind needs --at <time>"))?;
-    let at = undoscope::web::parse_moment(&at_raw).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "the --at time could not be read")
-    })?;
+    // A time first, in either shape rewind has always taken; a word
+    // that is not a time is tried as a moment's name.
+    let at = match undoscope::web::parse_moment(&at_raw) {
+        Some(t) => t,
+        None => store.moment_at(&at_raw)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the --at time could not be read, and no moment is named '{at_raw}'"),
+            )
+        })?,
+    };
     let root = store.root()?;
     let report = capture::rewind_folder(&mut store, &root, at)?;
     println!(
@@ -443,6 +678,12 @@ fn cmd_prune(args: Args) -> io::Result<()> {
         report.chunks_removed,
         human_bytes(report.bytes_freed)
     );
+    if report.kept_pinned > 0 {
+        println!(
+            "kept {} versions because their files are pinned",
+            report.kept_pinned
+        );
+    }
     Ok(())
 }
 
@@ -462,6 +703,7 @@ fn cmd_stats(args: Args) -> io::Result<()> {
     };
     println!("files:         {}", s.files);
     println!("versions:      {}", s.versions);
+    println!("pinned files:  {}", store.pinned_count()?);
     println!("unique chunks: {}", s.chunks);
     println!("raw bytes:     {} ({})", s.raw_bytes, human_bytes(s.raw_bytes));
     println!(
@@ -501,8 +743,14 @@ fn main() -> ExitCode {
         "search" => cmd_search(args),
         "restore" => cmd_restore(args),
         "show" => cmd_show(args),
+        "diff" => cmd_diff(args),
         "rewind" => cmd_rewind(args),
+        "moment" => cmd_moment(args),
+        "moments" => cmd_moments(args),
+        "pin" => cmd_pin(args, true),
+        "unpin" => cmd_pin(args, false),
         "prune" => cmd_prune(args),
+        "verify" => cmd_verify(args),
         "stats" => cmd_stats(args),
         other => {
             eprintln!("error: unknown command '{other}'\n\n{USAGE}");
