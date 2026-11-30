@@ -53,8 +53,11 @@ token discipline; the family resemblance is on purpose.
 ## Layout
 
 - A slim header: the word UndoScope, the watched folder path in mono,
-  links to Timeline, Rewind and Stats, the pause button, the theme
-  toggle. One line, hairline underneath.
+  links to Files, Timeline, Search, Rewind and Retention, the pause
+  button, the theme toggle. One line, hairline underneath.
+- The search page (added in v1.1) is the same system with no new
+  parts: one text input, one select, the primary button, and results
+  as version rows with the matching event or content line under each.
 - Home is the file list: one row per file, path in mono, latest change
   in words, version count and size right aligned. Rows are links, not
   cards.

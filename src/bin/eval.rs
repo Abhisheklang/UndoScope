@@ -1,6 +1,16 @@
-// The v0.5 gate, run as a report, not a test: it walks the labelled
-// corpus in eval/cases, runs the semantic engine over every before/after
-// pair, and writes the numbers to eval/results.md raw, good or bad.
+// The gate, run as a report, not a test: it walks the labelled corpus
+// in eval/cases, runs the engines over every case, and writes the
+// numbers to eval/results.md raw, good or bad.
+//
+// Three corpora, scored separately:
+// - code: before/after pairs of one file, run through the tree-sitter
+//   engine (the v0.5 gate, unchanged).
+// - prose: before/after pairs of a Markdown or text file, run through
+//   the prose engine (v1.1).
+// - cross-file: two files before and after, captured into a real store
+//   as one batch and checked for block-moved-across-files events
+//   (v1.1). Only the move events are scored there; the removal and
+//   addition they replace are the within-file engine's business.
 //
 // Usage: cargo run --release --bin eval
 // Needs difftastic at ~/workspace/tools/difft/difft for the comparison
@@ -9,33 +19,44 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use undoscope::capture::{self, Outcome};
+use undoscope::prose;
 use undoscope::semantic;
+use undoscope::store::Store;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Truth {
     language: String,
     #[serde(default)]
     group: Option<String>,
+    #[serde(default)]
+    from_name: Option<String>,
+    #[serde(default)]
+    to_name: Option<String>,
     expected: Vec<Expected>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Expected {
     kind: String,
     subject: String,
     #[serde(default)]
     to: Option<String>,
+    #[serde(default)]
+    side: Option<String>,
 }
 
 struct CaseResult {
     name: String,
+    category: String,
     language: String,
     group: Option<String>,
     expected: Vec<Expected>,
     reported: Vec<semantic::SemEvent>,
     correct: usize,
+    correct_kinds: Vec<String>,
     missed: Vec<String>,
     extra: Vec<String>,
     difftastic_lines: Option<usize>,
@@ -91,14 +112,155 @@ For a single change the diff is the thing to read; the event is the
 thing to scan across a month of changes.
 "#;
 
-fn matches(expected: &Expected, ev: &semantic::SemEvent) -> bool {
+fn matches(expected: &Expected, ev: &semantic::SemEvent, side: Option<&str>) -> bool {
     if ev.kind != expected.kind || ev.subject != expected.subject {
         return false;
+    }
+    if let Some(want) = &expected.side {
+        if side != Some(want.as_str()) {
+            return false;
+        }
     }
     match &expected.to {
         Some(to) => ev.detail.contains(to),
         None => true,
     }
+}
+
+// Greedy one-to-one matching of expected against reported, the same
+// accounting for every corpus.
+fn score(
+    name: String,
+    category: &str,
+    language: String,
+    group: Option<String>,
+    expected: Vec<Expected>,
+    reported: Vec<semantic::SemEvent>,
+    sides: &[Option<String>],
+    difftastic_lines: Option<usize>,
+) -> CaseResult {
+    let mut used = vec![false; reported.len()];
+    let mut correct = 0;
+    let mut correct_kinds = Vec::new();
+    let mut missed = Vec::new();
+    for exp in &expected {
+        let hit = reported.iter().enumerate().find(|(i, ev)| {
+            !used[*i] && matches(exp, ev, sides.get(*i).and_then(|s| s.as_deref()))
+        });
+        match hit {
+            Some((i, _)) => {
+                used[i] = true;
+                correct += 1;
+                correct_kinds.push(exp.kind.clone());
+            }
+            None => {
+                let side = exp
+                    .side
+                    .as_ref()
+                    .map(|s| format!(" ({s} side)"))
+                    .unwrap_or_default();
+                missed.push(format!("{} {}{}", exp.kind, exp.subject, side));
+            }
+        }
+    }
+    let extra: Vec<String> = reported
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !used[*i])
+        .map(|(_, ev)| format!("{} {}", ev.kind, ev.subject))
+        .collect();
+    CaseResult {
+        name,
+        category: category.to_string(),
+        language,
+        group,
+        expected,
+        reported,
+        correct,
+        correct_kinds,
+        missed,
+        extra,
+        difftastic_lines,
+    }
+}
+
+fn ext_for(language: &str) -> &'static str {
+    match language {
+        "rust" => "rs",
+        "typescript" => "ts",
+        "python" => "py",
+        "markdown" => "md",
+        "text" => "txt",
+        other => panic!("unknown language {other}"),
+    }
+}
+
+fn capture_one(store: &mut Store, root: &Path, file: &Path) -> i64 {
+    match capture::capture_path(store, root, file).unwrap() {
+        Outcome::Captured(id) | Outcome::Deleted(id) => id,
+        Outcome::Unchanged => panic!("{} did not capture", file.display()),
+    }
+}
+
+// A cross-file case runs the real capture path: both files are
+// captured, edited, captured again as one batch, and the move check
+// runs over the batch, exactly as the watcher would do it.
+fn run_cross_file(
+    name: &str,
+    dir: &Path,
+    truth: &Truth,
+) -> (Vec<semantic::SemEvent>, Vec<Option<String>>) {
+    let ext = ext_for(&truth.language);
+    let from_name = truth.from_name.as_deref().unwrap_or("from");
+    let to_name = truth.to_name.as_deref().unwrap_or("to");
+    let base = std::env::temp_dir().join(format!("undoscope-eval-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = base.join("watched");
+    let store_dir = base.join("store");
+    fs::create_dir_all(&root).unwrap();
+    let mut store = Store::open(&store_dir, true).unwrap();
+    store.set_root(&root).unwrap();
+    let from_path = root.join(from_name);
+    let to_path = root.join(to_name);
+
+    fs::write(
+        &from_path,
+        fs::read(dir.join(format!("from-before.{ext}"))).unwrap(),
+    )
+    .unwrap();
+    capture_one(&mut store, &root, &from_path);
+    let to_before = dir.join(format!("to-before.{ext}"));
+    if to_before.exists() {
+        fs::write(&to_path, fs::read(&to_before).unwrap()).unwrap();
+        capture_one(&mut store, &root, &to_path);
+    }
+
+    fs::write(
+        &from_path,
+        fs::read(dir.join(format!("from-after.{ext}"))).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &to_path,
+        fs::read(dir.join(format!("to-after.{ext}"))).unwrap(),
+    )
+    .unwrap();
+    let va = capture_one(&mut store, &root, &from_path);
+    let vb = capture_one(&mut store, &root, &to_path);
+    capture::cross_file_moves(&store, &[va, vb]).unwrap();
+
+    let mut reported = Vec::new();
+    let mut sides = Vec::new();
+    for (version, side) in [(va, "from"), (vb, "to")] {
+        for ev in store.events_for_version(version).unwrap() {
+            if ev.kind == "block-moved-across-files" {
+                reported.push(ev);
+                sides.push(Some(side.to_string()));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&base);
+    (reported, sides)
 }
 
 fn main() {
@@ -121,40 +283,39 @@ fn main() {
         let dir = cases_dir.join(&name);
         let truth: Truth =
             serde_json::from_str(&fs::read_to_string(dir.join("truth.json")).unwrap()).unwrap();
-        let ext = match truth.language.as_str() {
-            "rust" => "rs",
-            "typescript" => "ts",
-            "python" => "py",
-            other => panic!("unknown language {other}"),
+        let ext = ext_for(&truth.language);
+        let category = if truth.group.as_deref() == Some("cross-file") {
+            "cross-file"
+        } else if matches!(truth.language.as_str(), "markdown" | "text") {
+            "prose"
+        } else {
+            "code"
         };
+
+        if category == "cross-file" {
+            let (reported, sides) = run_cross_file(&name, &dir, &truth);
+            results.push(score(
+                name,
+                category,
+                truth.language.clone(),
+                truth.group.clone(),
+                truth.expected.clone(),
+                reported,
+                &sides,
+                None,
+            ));
+            continue;
+        }
+
         let before = fs::read(dir.join(format!("before.{ext}"))).unwrap();
         let after = fs::read(dir.join(format!("after.{ext}"))).unwrap();
-        let reported = semantic::analyze(&format!("case.{ext}"), &before, &after);
+        let reported = if category == "prose" {
+            prose::analyze_prose(&format!("case.{ext}"), &before, &after)
+        } else {
+            semantic::analyze(&format!("case.{ext}"), &before, &after)
+        };
 
-        let mut used = vec![false; reported.len()];
-        let mut correct = 0;
-        let mut missed = Vec::new();
-        for exp in &truth.expected {
-            let hit = reported
-                .iter()
-                .enumerate()
-                .find(|(i, ev)| !used[*i] && matches(exp, ev));
-            match hit {
-                Some((i, _)) => {
-                    used[i] = true;
-                    correct += 1;
-                }
-                None => missed.push(format!("{} {}", exp.kind, exp.subject)),
-            }
-        }
-        let extra: Vec<String> = reported
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !used[*i])
-            .map(|(_, ev)| format!("{} {}", ev.kind, ev.subject))
-            .collect();
-
-        let difftastic_lines = if difft_available {
+        let difftastic_lines = if category == "code" && difft_available {
             let out = Command::new(&difft)
                 .args(["--display", "inline", "--color", "never"])
                 .arg(dir.join(format!("before.{ext}")))
@@ -172,153 +333,164 @@ fn main() {
             None
         };
 
-        results.push(CaseResult {
+        results.push(score(
             name,
-            language: truth.language,
-            group: truth.group,
-            expected: truth.expected,
+            category,
+            truth.language.clone(),
+            truth.group.clone(),
+            truth.expected.clone(),
             reported,
-            correct,
-            missed,
-            extra,
+            &[],
             difftastic_lines,
-        });
+        ));
     }
-
-    // Per-kind precision and recall.
-    let mut kinds: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
-    for r in &results {
-        for exp in &r.expected {
-            let e = kinds.entry(exp.kind.clone()).or_default();
-            e.0 += 1;
-        }
-        for ev in &r.reported {
-            let e = kinds.entry(ev.kind.clone()).or_default();
-            e.1 += 1;
-        }
-    }
-    // Correct counts per kind: recompute from matches.
-    let mut kind_correct: BTreeMap<String, usize> = BTreeMap::new();
-    for r in &results {
-        let mut used = vec![false; r.reported.len()];
-        for exp in &r.expected {
-            if let Some((i, _)) = r
-                .reported
-                .iter()
-                .enumerate()
-                .find(|(i, ev)| !used[*i] && matches(exp, ev))
-            {
-                used[i] = true;
-                *kind_correct.entry(exp.kind.clone()).or_default() += 1;
-            }
-        }
-    }
-
-    let total_expected: usize = results.iter().map(|r| r.expected.len()).sum();
-    let total_reported: usize = results.iter().map(|r| r.reported.len()).sum();
-    let total_correct: usize = results.iter().map(|r| r.correct).sum();
-    let rename_edit: Vec<&CaseResult> = results
-        .iter()
-        .filter(|r| r.group.as_deref() == Some("rename-plus-edit"))
-        .collect();
-    let rename_edit_correct: usize = rename_edit.iter().map(|r| r.correct).sum();
-    let rename_edit_expected: usize = rename_edit.iter().map(|r| r.expected.len()).sum();
 
     let mut md = String::new();
-    md.push_str("# v0.5 gate results\n\n");
+    md.push_str("# Eval gate results\n\n");
+    let count_in = |cat: &str| results.iter().filter(|r| r.category == cat).count();
     md.push_str(&format!(
-        "Corpus: {} cases, {} labelled edits, across Rust, TypeScript and Python, \
-         built from real files in quarry, pointgoblin and this repo. \
-         Ground truth is known by construction: each case is one scripted edit. \
-         Generated by `cargo run --release --bin eval`.\n\n",
+        "Corpus: {} cases in three parts, scored separately: {} code cases (the v0.5 corpus), \
+         {} prose cases and {} cross-file cases (v1.1). Ground truth is known by construction: \
+         each case is one scripted edit to a real file, or, for the plain text cases, to a small \
+         hand-written notes fixture. Generated by `cargo run --release --bin eval`.\n\n",
         results.len(),
-        total_expected
+        count_in("code"),
+        count_in("prose"),
+        count_in("cross-file")
     ));
-    md.push_str("## Headline\n\n");
-    md.push_str(&format!(
-        "- Events reported: {}\n- Correct: {}\n- Precision: {:.1}% ({}/{} reported events matched the labelled truth)\n- Recall: {:.1}% ({}/{} labelled changes found)\n- Missed labelled changes: {}\n- Extra events reported: {}\n\n",
-        total_reported,
-        total_correct,
-        100.0 * total_correct as f64 / total_reported.max(1) as f64,
-        total_correct,
-        total_reported,
-        100.0 * total_correct as f64 / total_expected.max(1) as f64,
-        total_correct,
-        total_expected,
-        total_expected - total_correct,
-        total_reported - total_correct,
-    ));
-    md.push_str("## Rename plus edit (the Mnemosyne weakness)\n\n");
-    md.push_str(&format!(
-        "A rename in the same save as a body edit must still read as a rename, \
-         not a delete plus an add. {} of {} such cases were reported as renames.\n\n",
-        rename_edit_correct, rename_edit_expected
-    ));
-    for r in &rename_edit {
+
+    for (cat, title) in [
+        ("code", "Code corpus"),
+        ("prose", "Prose corpus"),
+        ("cross-file", "Cross-file corpus"),
+    ] {
+        let cases: Vec<&CaseResult> = results.iter().filter(|r| r.category == cat).collect();
+        if cases.is_empty() {
+            continue;
+        }
+        let total_expected: usize = cases.iter().map(|r| r.expected.len()).sum();
+        let total_reported: usize = cases.iter().map(|r| r.reported.len()).sum();
+        let total_correct: usize = cases.iter().map(|r| r.correct).sum();
+        md.push_str(&format!("## {title}\n\n"));
         md.push_str(&format!(
-            "- {}: {} of {} expected events correct{}\n",
-            r.name,
-            r.correct,
-            r.expected.len(),
-            if r.missed.is_empty() {
-                String::new()
-            } else {
-                format!("; missed {}", r.missed.join(", "))
+            "- Events reported: {}\n- Correct: {}\n- Precision: {:.1}% ({}/{} reported events matched the labelled truth)\n- Recall: {:.1}% ({}/{} labelled changes found)\n- Missed labelled changes: {}\n- Extra events reported: {}\n\n",
+            total_reported,
+            total_correct,
+            100.0 * total_correct as f64 / total_reported.max(1) as f64,
+            total_correct,
+            total_reported,
+            100.0 * total_correct as f64 / total_expected.max(1) as f64,
+            total_correct,
+            total_expected,
+            total_expected - total_correct,
+            total_reported - total_correct,
+        ));
+
+        if cat == "code" {
+            let rename_edit: Vec<&&CaseResult> = cases
+                .iter()
+                .filter(|r| r.group.as_deref() == Some("rename-plus-edit"))
+                .collect();
+            let re_correct: usize = rename_edit.iter().map(|r| r.correct).sum();
+            let re_expected: usize = rename_edit.iter().map(|r| r.expected.len()).sum();
+            md.push_str("### Rename plus edit (the Mnemosyne weakness)\n\n");
+            md.push_str(&format!(
+                "A rename in the same save as a body edit must still read as a rename, \
+                 not a delete plus an add. {} of {} such cases were reported as renames.\n\n",
+                re_correct, re_expected
+            ));
+            for r in &rename_edit {
+                md.push_str(&format!(
+                    "- {}: {} of {} expected events correct{}\n",
+                    r.name,
+                    r.correct,
+                    r.expected.len(),
+                    if r.missed.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; missed {}", r.missed.join(", "))
+                    }
+                ));
             }
-        ));
-    }
-    md.push_str("\n## Per kind\n\n");
-    md.push_str("| kind | expected | reported | correct | precision | recall | missed |\n");
-    md.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
-    for (kind, (expected, reported, _)) in &kinds {
-        let correct = kind_correct.get(kind).copied().unwrap_or(0);
-        let precision = if *reported > 0 {
-            100.0 * correct as f64 / *reported as f64
-        } else {
-            100.0
-        };
-        let recall = if *expected > 0 {
-            100.0 * correct as f64 / *expected as f64
-        } else {
-            100.0
-        };
-        md.push_str(&format!(
-            "| {} | {} | {} | {} | {:.1}% | {:.1}% | {} |\n",
-            kind,
-            expected,
-            reported,
-            correct,
-            precision,
-            recall,
-            expected - correct
-        ));
-    }
-    md.push_str("\n## Per case\n\n");
-    md.push_str("| case | language | expected | correct | missed | extra |\n");
-    md.push_str("| --- | --- | --- | --- | --- | --- |\n");
-    for r in &results {
-        md.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} |\n",
-            r.name,
-            r.language,
-            r.expected.len(),
-            r.correct,
-            if r.missed.is_empty() {
-                "-".to_string()
-            } else {
-                r.missed.join("; ")
-            },
-            if r.extra.is_empty() {
-                "-".to_string()
-            } else {
-                r.extra.join("; ")
+            md.push_str("\n");
+        }
+        if cat == "cross-file" {
+            md.push_str(
+                "Only block-moved-across-files events are scored here: two per move, \
+                 one on each file's new version. The false-friend case labels no events \
+                 and passes only if no move is reported.\n\n",
+            );
+        }
+
+        // Per-kind precision and recall within this corpus.
+        let mut kinds: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let mut kind_correct: BTreeMap<String, usize> = BTreeMap::new();
+        for r in &cases {
+            for exp in &r.expected {
+                kinds.entry(exp.kind.clone()).or_default().0 += 1;
             }
-        ));
+            for ev in &r.reported {
+                kinds.entry(ev.kind.clone()).or_default().1 += 1;
+            }
+            for k in &r.correct_kinds {
+                *kind_correct.entry(k.clone()).or_default() += 1;
+            }
+        }
+        md.push_str("### Per kind\n\n");
+        md.push_str("| kind | expected | reported | correct | precision | recall | missed |\n");
+        md.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+        for (kind, (expected, reported)) in &kinds {
+            let correct = kind_correct.get(kind).copied().unwrap_or(0);
+            let precision = if *reported > 0 {
+                100.0 * correct as f64 / *reported as f64
+            } else {
+                100.0
+            };
+            let recall = if *expected > 0 {
+                100.0 * correct as f64 / *expected as f64
+            } else {
+                100.0
+            };
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {:.1}% | {:.1}% | {} |\n",
+                kind,
+                expected,
+                reported,
+                correct,
+                precision,
+                recall,
+                expected - correct
+            ));
+        }
+        md.push_str("\n### Per case\n\n");
+        md.push_str("| case | language | expected | correct | missed | extra |\n");
+        md.push_str("| --- | --- | --- | --- | --- | --- |\n");
+        for r in &cases {
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} |\n",
+                r.name,
+                r.language,
+                r.expected.len(),
+                r.correct,
+                if r.missed.is_empty() {
+                    "-".to_string()
+                } else {
+                    r.missed.join("; ")
+                },
+                if r.extra.is_empty() {
+                    "-".to_string()
+                } else {
+                    r.extra.join("; ")
+                }
+            ));
+        }
+        md.push_str("\n");
     }
-    md.push_str("\n## Difftastic comparison\n\n");
+
+    md.push_str("## Difftastic comparison\n\n");
     if difft_available {
         md.push_str(
-            "Difftastic 0.72.0 ran on every before/after pair with `--display inline`. \
+            "Difftastic 0.72.0 ran on every code pair with `--display inline`. \
              Its raw output for each case is saved under eval/difftastic/. \
              What follows is what it shows next to what the event engine reports, \
              read from those outputs, not from memory.\n\n",
@@ -340,7 +512,7 @@ fn main() {
         );
         md.push_str("| case | difftastic output lines | what it shows |\n");
         md.push_str("| --- | --- | --- |\n");
-        for r in &results {
+        for r in results.iter().filter(|r| r.category == "code") {
             md.push_str(&format!(
                 "| {} | {} | see eval/difftastic/{}.txt |\n",
                 r.name,

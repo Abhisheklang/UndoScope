@@ -1,0 +1,10 @@
+{
+  "language": "markdown",
+  "source": "quarry/README.md",
+  "expected": [
+    {
+      "kind": "paragraph-removed",
+      "subject": "**JSON API** \u2014 `GET /api/search?q=...` and `GET /api/stat..."
+    }
+  ]
+}

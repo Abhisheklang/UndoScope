@@ -1,7 +1,7 @@
 /home/hatch/workspace/undoscope/app/eval/cases/rs-change-import/after.rs --- Rust
  1    use similar::{ChangeTag, TextDiff};
     1 use similar::{Algorithm, ChangeTag, TextDiff};
-    3 // Line counts are all v0.1 needs from a diff. Returns None when either side
-    4 // is not plausible text, so binary versions just show no counts at all
-    5 // instead of garbage numbers.
+    3 pub enum DiffLine {
+    4     Context(String),
+    5     Added(String),
 

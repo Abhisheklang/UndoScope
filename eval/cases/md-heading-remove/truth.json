@@ -1,0 +1,14 @@
+{
+  "language": "markdown",
+  "source": "quarry/README.md",
+  "expected": [
+    {
+      "kind": "heading-removed",
+      "subject": "Licence"
+    },
+    {
+      "kind": "paragraph-removed",
+      "subject": "MIT \u2014 see [LICENSE](LICENSE). Quarry is 100% original cod..."
+    }
+  ]
+}

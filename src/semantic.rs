@@ -78,7 +78,7 @@ pub struct SemEvent {
 }
 
 impl SemEvent {
-    fn plain(kind: &str, subject: &str) -> SemEvent {
+    pub(crate) fn plain(kind: &str, subject: &str) -> SemEvent {
         SemEvent {
             kind: kind.to_string(),
             subject: subject.to_string(),
@@ -88,7 +88,7 @@ impl SemEvent {
         }
     }
 
-    fn detected(kind: &str, subject: &str, detail: &str, confidence: f64) -> SemEvent {
+    pub(crate) fn detected(kind: &str, subject: &str, detail: &str, confidence: f64) -> SemEvent {
         SemEvent {
             kind: kind.to_string(),
             subject: subject.to_string(),
@@ -124,6 +124,37 @@ pub fn sentence(ev: &SemEvent) -> String {
             ev.subject,
             ev.confidence.unwrap_or(0.0)
         ),
+        "block-moved-across-files" => format!(
+            "moved `{}` {} (detected, {:.2} confidence)",
+            ev.subject,
+            ev.detail,
+            ev.confidence.unwrap_or(0.0)
+        ),
+        "heading-added" => format!("added the heading `{}`", ev.subject),
+        "heading-removed" => format!("removed the heading `{}`", ev.subject),
+        "heading-renamed" => format!(
+            "renamed the heading `{}` to {} (detected, {:.2} confidence)",
+            ev.subject,
+            ev.detail,
+            ev.confidence.unwrap_or(0.0)
+        ),
+        "section-moved" => format!(
+            "moved the section `{}` (detected, {:.2} confidence)",
+            ev.subject,
+            ev.confidence.unwrap_or(0.0)
+        ),
+        "paragraph-added" => format!("added a paragraph: `{}`", ev.subject),
+        "paragraph-removed" => format!("removed a paragraph: `{}`", ev.subject),
+        "paragraph-edited" => format!(
+            "edited the paragraph `{}` (detected, {:.2} confidence)",
+            ev.subject,
+            ev.confidence.unwrap_or(0.0)
+        ),
+        "paragraph-moved" => format!(
+            "moved the paragraph `{}` (detected, {:.2} confidence)",
+            ev.subject,
+            ev.confidence.unwrap_or(0.0)
+        ),
         _ => format!("{} {}", ev.kind, ev.subject),
     }
 }
@@ -140,18 +171,18 @@ pub fn file_renamed(from: &str) -> SemEvent {
     SemEvent::detected("file-renamed", "", from, 1.0)
 }
 
-fn normalize(s: &str) -> String {
+pub(crate) fn normalize(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn tokens(s: &str) -> HashSet<String> {
+pub(crate) fn tokens(s: &str) -> HashSet<String> {
     s.split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|t| !t.is_empty())
         .map(|t| t.to_string())
         .collect()
 }
 
-fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+pub(crate) fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
     }
@@ -435,7 +466,7 @@ struct MatchedPair {
 // Longest increasing subsequence, used to tell a real move from the
 // ordinary reshuffling a neighbouring add or delete causes. Items outside
 // the subsequence are the ones that actually moved.
-fn longest_increasing_subsequence(seq: &[usize]) -> Vec<bool> {
+pub(crate) fn longest_increasing_subsequence(seq: &[usize]) -> Vec<bool> {
     let n = seq.len();
     let mut prev = vec![usize::MAX; n];
     let mut tails: Vec<usize> = Vec::new();
@@ -699,6 +730,67 @@ pub fn analyze(path: &str, old: &[u8], new: &[u8]) -> Vec<SemEvent> {
         None => return Vec::new(),
     };
     compare(old_items, new_items)
+}
+
+// A function lifted out of its file: name, normalised signature and body.
+// Cross-file move detection works on these, because the function it is
+// looking for is by definition not in the file being compared.
+#[derive(Debug, Clone)]
+pub struct LooseFn {
+    pub name: String,
+    pub signature: String,
+    pub body: String,
+}
+
+// Every function in a file, in file order. Empty for unsupported
+// languages, oversized files and files that fail to parse.
+pub fn functions_in(path: &str, source: &[u8]) -> Vec<LooseFn> {
+    let lang = match language_for(path) {
+        Some(l) => l,
+        None => return Vec::new(),
+    };
+    if source.len() > MAX_TEXT_BYTES {
+        return Vec::new();
+    }
+    match extract(lang, source) {
+        Some(items) => items
+            .into_iter()
+            .filter(|i| i.kind == ItemKind::Function)
+            .map(|i| LooseFn {
+                name: i.name,
+                signature: i.signature,
+                body: i.body,
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+// Would the rename matcher pair these two up? Returns the confidence if
+// so. Cross-file moves use exactly the rename thresholds: a function
+// that moved house is a rename whose name stayed and whose file changed,
+// and it can survive a light edit on the way for the same reason.
+pub fn rename_match(a: &LooseFn, b: &LooseFn) -> Option<f64> {
+    let ia = make_item(
+        ItemKind::Function,
+        a.name.clone(),
+        a.signature.clone(),
+        a.body.clone(),
+        0,
+    );
+    let ib = make_item(
+        ItemKind::Function,
+        b.name.clone(),
+        b.signature.clone(),
+        b.body.clone(),
+        0,
+    );
+    let (score, body, shape) = rename_score(&ia, &ib);
+    if score >= RENAME_SCORE && (body >= RENAME_BODY_MIN || shape >= RENAME_SHAPE_MIN) {
+        Some((score * 100.0).round() / 100.0)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

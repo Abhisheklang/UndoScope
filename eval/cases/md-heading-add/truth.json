@@ -1,0 +1,14 @@
+{
+  "language": "markdown",
+  "source": "quarry/README.md",
+  "expected": [
+    {
+      "kind": "heading-added",
+      "subject": "Contributing"
+    },
+    {
+      "kind": "paragraph-added",
+      "subject": "Open an issue before a large change so the shape of it ca..."
+    }
+  ]
+}

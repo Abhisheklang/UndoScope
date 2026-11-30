@@ -1,0 +1,10 @@
+{
+  "language": "markdown",
+  "source": "quarry/README.md",
+  "expected": [
+    {
+      "kind": "paragraph-removed",
+      "subject": "Then open <http://localhost:3000>, or query the API:"
+    }
+  ]
+}

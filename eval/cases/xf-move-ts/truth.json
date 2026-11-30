@@ -1,0 +1,21 @@
+{
+  "language": "typescript",
+  "source": "quarry/src/crawler.ts -> text.ts",
+  "group": "cross-file",
+  "from_name": "crawler.ts",
+  "to_name": "text.ts",
+  "expected": [
+    {
+      "kind": "block-moved-across-files",
+      "subject": "normalizeUrl",
+      "side": "from",
+      "to": "text.ts"
+    },
+    {
+      "kind": "block-moved-across-files",
+      "subject": "normalizeUrl",
+      "side": "to",
+      "to": "crawler.ts"
+    }
+  ]
+}

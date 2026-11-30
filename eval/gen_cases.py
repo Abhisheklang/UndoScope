@@ -18,6 +18,8 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CASES_DIR = os.path.join(ROOT, "eval", "cases")
 QUARRY = "/home/hatch/workspace/quarry/src/crawler.ts"
+TEXT_TS = "/home/hatch/workspace/quarry/src/text.ts"
+QUARRY_README = "/home/hatch/workspace/quarry/README.md"
 EVENTS = "/home/hatch/workspace/pointgoblin/backend/app/events.py"
 ERRORS = "/home/hatch/workspace/pointgoblin/backend/app/errors.py"
 TIMEFMT = os.path.join(ROOT, "src", "timefmt.rs")
@@ -37,10 +39,51 @@ def write_case(name, ext, before, after, source, expected, group=None):
         f.write(before)
     with open(os.path.join(d, f"after.{ext}"), "w") as f:
         f.write(after)
-    truth = {"language": {"ts": "typescript", "py": "python", "rs": "rust"}[ext],
+    truth = {"language": {"ts": "typescript", "py": "python", "rs": "rust",
+                          "md": "markdown", "txt": "text"}[ext],
              "source": source, "expected": expected}
     if group:
         truth["group"] = group
+    with open(os.path.join(d, "truth.json"), "w") as f:
+        json.dump(truth, f, indent=2)
+        f.write("\n")
+
+
+def excerpt(text):
+    """How the prose engine names a paragraph: whitespace flattened,
+    then the first 60 characters, cut at 57 with an ellipsis. Mirrors
+    excerpt() in src/prose.rs; the two must agree or every prose
+    subject in this corpus is wrong."""
+    flat = " ".join(text.split())
+    if len(flat) > 60:
+        return flat[:57] + "..."
+    return flat
+
+
+def para_containing(text, anchor):
+    """The blank-line-separated chunk of a document holding anchor."""
+    for chunk in text.split("\n\n"):
+        if anchor in chunk:
+            return chunk
+    raise SystemExit(f"paragraph not found: {anchor[:50]!r}")
+
+
+def write_xf_case(name, ext, from_name, to_name, from_before, from_after,
+                  to_before, to_after, source, expected):
+    """A cross-file case: two files, before and after. to_before can be
+    None, for a move into a file that does not exist yet."""
+    d = os.path.join(CASES_DIR, name)
+    os.makedirs(d, exist_ok=True)
+    files = {"from-before": from_before, "from-after": from_after,
+             "to-after": to_after}
+    if to_before is not None:
+        files["to-before"] = to_before
+    for stem, content in files.items():
+        with open(os.path.join(d, f"{stem}.{ext}"), "w") as f:
+            f.write(content)
+    truth = {"language": {"ts": "typescript", "py": "python", "rs": "rust"}[ext],
+             "source": source, "group": "cross-file",
+             "from_name": from_name, "to_name": to_name, "expected": expected}
     with open(os.path.join(d, "truth.json"), "w") as f:
         json.dump(truth, f, indent=2)
         f.write("\n")
@@ -409,6 +452,195 @@ def main():
         "rs-add-method")
     write_case("rs-add-method", "rs", store, after, "undoscope/src/store.rs",
                [{"kind": "function-added", "subject": "Store::blob_count"}])
+
+    # ---- Prose, from quarry/README.md (v1.1) ----
+
+    readme = read(QUARRY_README)
+
+    after = replace_once(readme,
+        "## Why build a search engine from scratch?",
+        "## Why build a search engine yourself?",
+        "md-heading-rename")
+    write_case("md-heading-rename", "md", readme, after, "quarry/README.md",
+               [{"kind": "heading-renamed", "subject": "Why build a search engine from scratch?",
+                 "to": "Why build a search engine yourself?"}])
+
+    # No word survives this rename; only the position can pair them.
+    after = replace_once(readme, "## Roadmap", "## Plans", "md-heading-rename-full")
+    write_case("md-heading-rename-full", "md", readme, after, "quarry/README.md",
+               [{"kind": "heading-renamed", "subject": "Roadmap", "to": "Plans"}])
+
+    new_section = ("## Contributing\n\n"
+                   "Open an issue before a large change so the shape of it can be agreed first.\n\n")
+    after = replace_once(readme, "## Licence", new_section + "## Licence", "md-heading-add")
+    write_case("md-heading-add", "md", readme, after, "quarry/README.md",
+               [{"kind": "heading-added", "subject": "Contributing"},
+                {"kind": "paragraph-added",
+                 "subject": excerpt("Open an issue before a large change so the shape of it can be agreed first.")}])
+
+    licence_para = para_containing(readme, "MIT — see [LICENSE](LICENSE)")
+    after = readme[:readme.index("## Licence")].rstrip("\n") + "\n"
+    write_case("md-heading-remove", "md", readme, after, "quarry/README.md",
+               [{"kind": "heading-removed", "subject": "Licence"},
+                {"kind": "paragraph-removed", "subject": excerpt(licence_para)}])
+
+    what_para = para_containing(readme, "Quarry is a search engine built from scratch")
+    after = replace_once(readme,
+        "scoped to one territory instead of the whole web",
+        "scoped to one territory rather than the whole web",
+        "md-paragraph-edit")
+    write_case("md-paragraph-edit", "md", readme, after, "quarry/README.md",
+               [{"kind": "paragraph-edited", "subject": excerpt(what_para)}])
+
+    corpus_para = para_containing(readme, "A deliberately fenced allowlist")
+    new_para = ("The allowlist is also what keeps a crawl finishable: four sources, "
+                "each with a hard cap, instead of an open-ended walk of the web.")
+    after = replace_once(readme, corpus_para, corpus_para + "\n\n" + new_para, "md-paragraph-add")
+    write_case("md-paragraph-add", "md", readme, after, "quarry/README.md",
+               [{"kind": "paragraph-added", "subject": excerpt(new_para)}])
+
+    after = replace_once(readme,
+        "Then open <http://localhost:3000>, or query the API:\n\n", "",
+        "md-paragraph-remove")
+    write_case("md-paragraph-remove", "md", readme, after, "quarry/README.md",
+               [{"kind": "paragraph-removed",
+                 "subject": "Then open <http://localhost:3000>, or query the API:"}])
+
+    rerun_para = para_containing(readme, "Re-running `node src/crawl.ts --live` resumes")
+    after = readme.replace(rerun_para + "\n\n", "", 1)
+    after = after.replace("## The corpus", rerun_para + "\n\n## The corpus", 1)
+    write_case("md-paragraph-move", "md", readme, after, "quarry/README.md",
+               [{"kind": "paragraph-moved", "subject": excerpt(rerun_para)}])
+
+    # Roadmap moves a long way up the file, past most of the document.
+    # (Moving it one place down, past the two-block Licence section,
+    # is genuinely ambiguous: order alone cannot say which of the two
+    # sections was cut, and the engine blames the smaller one.)
+    r_idx = readme.index("## Roadmap")
+    l_idx = readme.index("## Licence")
+    section = readme[r_idx:l_idx].strip("\n")
+    rest = readme[:r_idx] + readme[l_idx:]
+    after = rest.replace("## What is Quarry?", section + "\n\n## What is Quarry?", 1)
+    write_case("md-section-move", "md", readme, after, "quarry/README.md",
+               [{"kind": "section-moved", "subject": "Roadmap"}])
+
+    snippets_item = "**Snippets** — cut around the first match, query terms highlighted"
+    after = replace_once(readme,
+        "- " + snippets_item,
+        "- **Snippets** — cut around the first match, with the query terms highlighted",
+        "md-list-edit")
+    write_case("md-list-edit", "md", readme, after, "quarry/README.md",
+               [{"kind": "paragraph-edited", "subject": excerpt(snippets_item)}])
+
+    json_item = ("**JSON API** — `GET /api/search?q=...` and `GET /api/stats`; "
+                 "the web UI is just one client of the engine")
+    after = replace_once(readme, "- " + json_item + "\n", "", "md-list-remove")
+    write_case("md-list-remove", "md", readme, after, "quarry/README.md",
+               [{"kind": "paragraph-removed", "subject": excerpt(json_item)}])
+
+    new_item = "**Request log** — every crawl and search is written to a local log you can replay"
+    after = replace_once(readme, "- " + json_item, "- " + json_item + "\n- " + new_item, "md-list-add")
+    write_case("md-list-add", "md", readme, after, "quarry/README.md",
+               [{"kind": "paragraph-added", "subject": excerpt(new_item)}])
+
+    bm25_para = para_containing(readme, "What is BM25?")
+    new_para = ("**How are snippets built?**\n"
+                "When a page matches, the engine finds the first position where a query term lands "
+                "and cuts a window of text around it, so the result shows the term in context "
+                "rather than the start of the page.")
+    after = replace_once(readme, bm25_para, new_para, "md-paragraph-rewrite")
+    write_case("md-paragraph-rewrite", "md", readme, after, "quarry/README.md",
+               [{"kind": "paragraph-removed", "subject": excerpt(bm25_para)},
+                {"kind": "paragraph-added", "subject": excerpt(new_para)}])
+
+    # ---- Plain text, a small hand-written notes file (v1.1) ----
+
+    notes = (
+        "The workshop runs on Saturday morning at the library hall on the second floor.\n"
+        "\n"
+        "Bring a laptop with the toolchain installed, and a charger that fits the wall sockets there.\n"
+        "\n"
+        "We will pair up for the exercises after the first talk, and swap pairs halfway through.\n"
+        "\n"
+        "Notes from last time are in the shared folder, next to the recordings.\n"
+    )
+    after = notes.replace("Saturday", "Sunday")
+    write_case("txt-paragraph-edit", "txt", notes, after, "hand-written notes fixture",
+               [{"kind": "paragraph-edited",
+                 "subject": excerpt("The workshop runs on Saturday morning at the library hall on the second floor.")}])
+
+    paras = notes.strip("\n").split("\n\n")
+    after = "\n\n".join([paras[2], paras[0], paras[1], paras[3]]) + "\n"
+    write_case("txt-paragraph-move", "txt", notes, after, "hand-written notes fixture",
+               [{"kind": "paragraph-moved", "subject": excerpt(paras[2])}])
+
+    # ---- Cross-file moves (v1.1) ----
+
+    text_ts = read(TEXT_TS)
+
+    rest, block = cut_py_block(events, "def display_id")
+    write_xf_case("xf-move-py", "py", "events.py", "errors.py",
+                  events, rest, errors, errors.rstrip("\n") + "\n\n\n" + block + "\n",
+                  "pointgoblin/backend/app/events.py -> errors.py",
+                  [{"kind": "block-moved-across-files", "subject": "display_id",
+                    "side": "from", "to": "errors.py"},
+                   {"kind": "block-moved-across-files", "subject": "display_id",
+                    "side": "to", "to": "events.py"}])
+
+    edited_block = block.replace("hexdigest()[:16]", "hexdigest()[:12]")
+    write_xf_case("xf-move-edit-py", "py", "events.py", "errors.py",
+                  events, rest, errors, errors.rstrip("\n") + "\n\n\n" + edited_block + "\n",
+                  "pointgoblin/backend/app/events.py -> errors.py",
+                  [{"kind": "block-moved-across-files", "subject": "display_id",
+                    "side": "from", "to": "errors.py"},
+                   {"kind": "block-moved-across-files", "subject": "display_id",
+                    "side": "to", "to": "events.py"}])
+
+    rest2, block2 = cut_py_block(events, "def create_bus")
+    write_xf_case("xf-move-newfile-py", "py", "events.py", "bus.py",
+                  events, rest2, None, block2 + "\n",
+                  "pointgoblin/backend/app/events.py -> new file bus.py",
+                  [{"kind": "block-moved-across-files", "subject": "create_bus",
+                    "side": "from", "to": "bus.py"},
+                   {"kind": "block-moved-across-files", "subject": "create_bus",
+                    "side": "to", "to": "events.py"}])
+
+    rest3, block3 = cut_block(timefmt, "pub fn human_bytes")
+    write_xf_case("xf-move-rs", "rs", "timefmt.rs", "diff.rs",
+                  timefmt, rest3, diff, diff.rstrip("\n") + "\n\n" + block3 + "\n",
+                  "undoscope/src/timefmt.rs -> diff.rs",
+                  [{"kind": "block-moved-across-files", "subject": "human_bytes",
+                    "side": "from", "to": "diff.rs"},
+                   {"kind": "block-moved-across-files", "subject": "human_bytes",
+                    "side": "to", "to": "timefmt.rs"}])
+
+    rest4, block4 = cut_block(crawler, "export function normalizeUrl")
+    write_xf_case("xf-move-ts", "ts", "crawler.ts", "text.ts",
+                  crawler, rest4, text_ts, text_ts.rstrip("\n") + "\n\n" + block4 + "\n",
+                  "quarry/src/crawler.ts -> text.ts",
+                  [{"kind": "block-moved-across-files", "subject": "normalizeUrl",
+                    "side": "from", "to": "text.ts"},
+                   {"kind": "block-moved-across-files", "subject": "normalizeUrl",
+                    "side": "to", "to": "crawler.ts"}])
+
+    rest5, block5 = cut_block(text_ts, "export function stem")
+    renamed_block = block5.replace("export function stem(", "export function stemWord(", 1)
+    write_xf_case("xf-move-rename-ts", "ts", "text.ts", "crawler.ts",
+                  text_ts, rest5, crawler, crawler.rstrip("\n") + "\n\n" + renamed_block + "\n",
+                  "quarry/src/text.ts -> crawler.ts",
+                  [{"kind": "block-moved-across-files", "subject": "stem",
+                    "side": "from", "to": "crawler.ts"},
+                   {"kind": "block-moved-across-files", "subject": "stemWord",
+                    "side": "to", "to": "text.ts"}])
+
+    # A false friend: display_id leaves events.py and a different
+    # function with a passing resemblance (a string in, a string out)
+    # arrives in errors.py in the same batch. No move may be reported.
+    friend = "\n\ndef room_label(code: str) -> str:\n    return f\"room:{code}\"\n"
+    write_xf_case("xf-false-friend-py", "py", "events.py", "errors.py",
+                  events, rest, errors, errors.rstrip("\n") + friend,
+                  "pointgoblin/backend/app/events.py, errors.py",
+                  [])
 
     print("wrote", len(os.listdir(CASES_DIR)), "cases to", CASES_DIR)
 

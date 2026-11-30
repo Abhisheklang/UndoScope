@@ -30,6 +30,25 @@ pub struct FileSummary {
     pub latest_at: i64,
 }
 
+// One search result: an event, with the version it belongs to.
+#[derive(Debug)]
+pub struct EventHit {
+    pub path: String,
+    pub version_id: i64,
+    pub captured_at: i64,
+    pub event: SemEvent,
+}
+
+// One search result: a version whose content contains the searched
+// text, with the first matching line as the snippet.
+#[derive(Debug)]
+pub struct ContentHit {
+    pub path: String,
+    pub version_id: i64,
+    pub captured_at: i64,
+    pub snippet: String,
+}
+
 // What a prune removed. Bytes freed counts blob files actually deleted.
 #[derive(Debug, Default)]
 pub struct PruneReport {
@@ -330,6 +349,135 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?);
+        }
+        Ok(out)
+    }
+
+    // Removes one event row matching kind and subject on a version.
+    // Cross-file move detection uses it to take back a function-removed
+    // or function-added event once the pair has been matched across
+    // files and replaced with a move event.
+    pub fn delete_event(&self, version_id: i64, kind: &str, subject: &str) -> io::Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM events WHERE id = (
+                     SELECT id FROM events
+                     WHERE version_id = ?1 AND kind = ?2 AND subject = ?3
+                     ORDER BY id LIMIT 1)",
+                params![version_id, kind, subject],
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        Ok(())
+    }
+
+    // Events matching a kind, a piece of text in the subject or detail,
+    // or both. Either filter can be off. Newest first, capped: a history
+    // search is for finding a change, not for exporting the index.
+    pub fn search_events(
+        &self,
+        kind: Option<&str>,
+        text: Option<&str>,
+        limit: i64,
+    ) -> io::Result<Vec<EventHit>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT f.path, e.version_id, v.captured_at,
+                        e.kind, e.subject, e.detail, e.confidence, e.detected
+                 FROM events e
+                 JOIN versions v ON v.id = e.version_id
+                 JOIN files f ON f.id = v.file_id
+                 WHERE (?1 IS NULL OR e.kind = ?1)
+                   AND (?2 IS NULL OR e.subject LIKE ?3 OR e.detail LIKE ?3)
+                 ORDER BY e.version_id DESC LIMIT ?4",
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        let like = text.map(|t| format!("%{t}%"));
+        let rows = stmt
+            .query_map(params![kind, text, like, limit], |row| {
+                Ok(EventHit {
+                    path: row.get(0)?,
+                    version_id: row.get(1)?,
+                    captured_at: row.get(2)?,
+                    event: SemEvent {
+                        kind: row.get(3)?,
+                        subject: row.get(4)?,
+                        detail: row.get(5)?,
+                        confidence: row.get(6)?,
+                        detected: row.get::<_, i64>(7)? != 0,
+                    },
+                })
+            })
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?);
+        }
+        Ok(out)
+    }
+
+    // Versions whose content contains the text, case-insensitively.
+    // Blobs are scanned once per unique content, not once per version:
+    // a popular content is checked once and every version holding it
+    // matches. Binary blobs and oversized ones are skipped, so a search
+    // never claims a match it did not actually see.
+    pub fn search_content(&self, text: &str, limit: i64) -> io::Result<Vec<ContentHit>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let needle = text.to_lowercase();
+        let mut versions: Vec<Version> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(&format!(
+                    "SELECT {} FROM versions v JOIN files f ON f.id = v.file_id
+                     WHERE v.hash IS NOT NULL ORDER BY v.id DESC",
+                    Self::VERSION_COLS
+                ))
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            let rows = stmt
+                .query_map([], Self::row_to_version)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            for row in rows {
+                versions.push(row.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?);
+            }
+        }
+        let mut by_hash: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        let mut out = Vec::new();
+        for v in versions {
+            if out.len() as i64 >= limit {
+                break;
+            }
+            let hash = v.hash.as_deref().unwrap_or_default();
+            let snippet = by_hash.entry(hash.to_string()).or_insert_with(|| {
+                let bytes = self.read_blob(hash).ok()?;
+                if bytes.len() > 8 * 1024 * 1024 {
+                    return None;
+                }
+                let content = String::from_utf8(bytes).ok()?;
+                content
+                    .lines()
+                    .find(|line| line.to_lowercase().contains(&needle))
+                    .map(|line| {
+                        let line = line.trim();
+                        if line.chars().count() > 120 {
+                            let cut: String = line.chars().take(117).collect();
+                            format!("{cut}...")
+                        } else {
+                            line.to_string()
+                        }
+                    })
+            });
+            if let Some(s) = snippet {
+                out.push(ContentHit {
+                    path: v.path.clone(),
+                    version_id: v.id,
+                    captured_at: v.captured_at,
+                    snippet: s.clone(),
+                });
+            }
         }
         Ok(out)
     }

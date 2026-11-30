@@ -1,0 +1,10 @@
+{
+  "language": "markdown",
+  "source": "quarry/README.md",
+  "expected": [
+    {
+      "kind": "paragraph-added",
+      "subject": "**Request log** \u2014 every crawl and search is written to a ..."
+    }
+  ]
+}

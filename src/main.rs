@@ -16,6 +16,7 @@ usage:
   undoscope watch <folder> [--store <dir>]
   undoscope serve [--store <dir>] [--port <n>]
   undoscope timeline [<path>] [--store <dir>] [--limit <n>]
+  undoscope search [<text>] [--kind <kind>] [--store <dir>] [--limit <n>]
   undoscope restore <path> --version <id> [--store <dir>]
   undoscope show <path> --version <id> [--store <dir>]
   undoscope rewind --at <time> [--store <dir>]
@@ -26,12 +27,17 @@ serve opens the web UI on http://127.0.0.1:<port> (default 7878),
 localhost only. rewind takes a unix time in milliseconds or a UTC
 time like 2026-11-30T14:25. prune removes old versions by age, by
 store size, or both; the latest version of a file is always kept.
+search finds versions whose content contains the text, and events
+whose subject or detail mentions it; --kind lists events of one kind
+(function-renamed, heading-renamed, paragraph-edited, and the rest),
+with or without a text.
 
 Paths are taken relative to the watched folder unless absolute.
 Times are UTC.";
 
 struct Args {
     store: Option<PathBuf>,
+    kind: Option<String>,
     version: Option<i64>,
     limit: i64,
     port: u16,
@@ -44,6 +50,7 @@ struct Args {
 fn parse_args(rest: &[String]) -> Result<Args, String> {
     let mut args = Args {
         store: None,
+        kind: None,
         version: None,
         limit: 30,
         port: 7878,
@@ -58,6 +65,10 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
             "--store" => {
                 i += 1;
                 args.store = rest.get(i).map(PathBuf::from);
+            }
+            "--kind" => {
+                i += 1;
+                args.kind = rest.get(i).cloned();
             }
             "--version" => {
                 i += 1;
@@ -200,6 +211,52 @@ fn cmd_timeline(args: Args) -> io::Result<()> {
                 continue;
             }
             println!("       {}", semantic::sentence(&ev));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_search(args: Args) -> io::Result<()> {
+    let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let store = Store::open(&store_dir, false)?;
+    let text = args.positional.first().map(|s| s.as_str());
+    if text.is_none() && args.kind.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "search needs a text, a --kind, or both",
+        ));
+    }
+    let events = store.search_events(args.kind.as_deref(), text, args.limit)?;
+    let content = match text {
+        Some(t) => store.search_content(t, args.limit)?,
+        None => Vec::new(),
+    };
+    if events.is_empty() && content.is_empty() {
+        println!("no matches");
+        return Ok(());
+    }
+    if !events.is_empty() {
+        println!("events:");
+        for hit in &events {
+            println!(
+                "  {}  {:<40} #{:<5} {}",
+                fmt_ts(hit.captured_at),
+                hit.path,
+                hit.version_id,
+                semantic::sentence(&hit.event)
+            );
+        }
+    }
+    if !content.is_empty() {
+        println!("content:");
+        for hit in &content {
+            println!(
+                "  {}  {:<40} #{:<5} {}",
+                fmt_ts(hit.captured_at),
+                hit.path,
+                hit.version_id,
+                hit.snippet
+            );
         }
     }
     Ok(())
@@ -359,6 +416,7 @@ fn main() -> ExitCode {
         "watch" => cmd_watch(args),
         "serve" => cmd_serve(args),
         "timeline" => cmd_timeline(args),
+        "search" => cmd_search(args),
         "restore" => cmd_restore(args),
         "show" => cmd_show(args),
         "rewind" => cmd_rewind(args),

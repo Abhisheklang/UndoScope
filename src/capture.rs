@@ -1,7 +1,9 @@
 use crate::diff;
+use crate::prose;
 use crate::semantic;
 use crate::store::{now_millis, Store};
 use ignore::WalkBuilder;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -141,7 +143,13 @@ fn attach_events(
                 Some(p) => match &p.hash {
                     Some(old_hash) => store
                         .read_blob(old_hash)
-                        .map(|old| semantic::analyze(rel, &old, bytes))
+                        .map(|old| {
+                            if prose::is_prose(rel) {
+                                prose::analyze_prose(rel, &old, bytes)
+                            } else {
+                                semantic::analyze(rel, &old, bytes)
+                            }
+                        })
                         .unwrap_or_default(),
                     None => Vec::new(),
                 },
@@ -154,6 +162,191 @@ fn attach_events(
         }
         _ => Ok(()),
     }
+}
+
+// The newest recorded content of a file strictly before a version:
+// what a modified or deleted version changed away from.
+fn content_before(store: &Store, path: &str, version_id: i64) -> Option<Vec<u8>> {
+    let history = store.versions_for(path).ok()?;
+    let prev = history.iter().filter(|v| v.id < version_id).max_by_key(|v| v.id)?;
+    let hash = prev.hash.as_ref()?;
+    store.read_blob(hash).ok()
+}
+
+struct MoveCandidate {
+    version_id: i64,
+    path: String,
+    func: semantic::LooseFn,
+    // A function-removed or function-added row exists on the version
+    // and is taken back when the pair matches.
+    event_row: bool,
+}
+
+// Cross-file move detection, run once over a batch of versions captured
+// together: one scan, or one debounce window of the watcher. A function
+// that disappears from one file and a highly similar one that appears
+// in another file in the same batch are reported as one move, on both
+// files, instead of a removal here and an addition there. The matching
+// is the rename matching from the semantic engine, so a function that
+// was edited on the way still pairs up, and the confidence is the
+// rename score. Changes that land in separate batches are never
+// paired: the window is the evidence, and outside it there is none.
+pub fn cross_file_moves(store: &Store, version_ids: &[i64]) -> io::Result<usize> {
+    let mut removals: Vec<MoveCandidate> = Vec::new();
+    let mut additions: Vec<MoveCandidate> = Vec::new();
+    // Created files are parsed only if the batch also removed
+    // something; in a plain scan of new files there is nothing to pair.
+    let mut created: Vec<(i64, String, Vec<u8>)> = Vec::new();
+
+    for &id in version_ids {
+        let Some(v) = store.version_by_id(id)? else {
+            continue;
+        };
+        match v.kind.as_str() {
+            "modified" => {
+                let events = store.events_for_version(id)?;
+                let removed: Vec<&str> = events
+                    .iter()
+                    .filter(|e| e.kind == "function-removed")
+                    .map(|e| e.subject.as_str())
+                    .collect();
+                let added: Vec<&str> = events
+                    .iter()
+                    .filter(|e| e.kind == "function-added")
+                    .map(|e| e.subject.as_str())
+                    .collect();
+                if !removed.is_empty() {
+                    if let Some(old) = content_before(store, &v.path, id) {
+                        let fns = semantic::functions_in(&v.path, &old);
+                        for name in removed {
+                            if let Some(f) = fns.iter().find(|f| f.name == name) {
+                                removals.push(MoveCandidate {
+                                    version_id: id,
+                                    path: v.path.clone(),
+                                    func: f.clone(),
+                                    event_row: true,
+                                });
+                            }
+                        }
+                    }
+                }
+                if !added.is_empty() {
+                    if let Some(hash) = &v.hash {
+                        if let Ok(bytes) = store.read_blob(hash) {
+                            let fns = semantic::functions_in(&v.path, &bytes);
+                            for name in added {
+                                if let Some(f) = fns.iter().find(|f| f.name == name) {
+                                    additions.push(MoveCandidate {
+                                        version_id: id,
+                                        path: v.path.clone(),
+                                        func: f.clone(),
+                                        event_row: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "deleted" => {
+                if let Some(old) = content_before(store, &v.path, id) {
+                    for f in semantic::functions_in(&v.path, &old) {
+                        removals.push(MoveCandidate {
+                            version_id: id,
+                            path: v.path.clone(),
+                            func: f,
+                            event_row: false,
+                        });
+                    }
+                }
+            }
+            "created" => {
+                if let Some(hash) = &v.hash {
+                    if let Ok(bytes) = store.read_blob(hash) {
+                        created.push((id, v.path.clone(), bytes));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !removals.is_empty() {
+        for (id, path, bytes) in &created {
+            for f in semantic::functions_in(path, bytes) {
+                additions.push(MoveCandidate {
+                    version_id: *id,
+                    path: path.clone(),
+                    func: f,
+                    event_row: false,
+                });
+            }
+        }
+    }
+    if removals.is_empty() || additions.is_empty() {
+        return Ok(0);
+    }
+
+    let mut scored: Vec<(f64, usize, usize)> = Vec::new();
+    for (r, rem) in removals.iter().enumerate() {
+        for (a, add) in additions.iter().enumerate() {
+            if rem.path == add.path {
+                continue;
+            }
+            if let Some(score) = semantic::rename_match(&rem.func, &add.func) {
+                scored.push((score, r, a));
+            }
+        }
+    }
+    scored.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut used_old: HashSet<usize> = HashSet::new();
+    let mut used_new: HashSet<usize> = HashSet::new();
+    let mut made = 0;
+    for (score, r, a) in scored {
+        if used_old.contains(&r) || used_new.contains(&a) {
+            continue;
+        }
+        used_old.insert(r);
+        used_new.insert(a);
+        let rem = &removals[r];
+        let add = &additions[a];
+        if rem.event_row {
+            store.delete_event(rem.version_id, "function-removed", &rem.func.name)?;
+        }
+        if add.event_row {
+            store.delete_event(add.version_id, "function-added", &add.func.name)?;
+        }
+        let (out_detail, in_detail) = if rem.func.name == add.func.name {
+            (
+                format!("to `{}`", add.path),
+                format!("from `{}`", rem.path),
+            )
+        } else {
+            (
+                format!("to `{}` as `{}`", add.path, add.func.name),
+                format!("from `{}` (was `{}`)", rem.path, rem.func.name),
+            )
+        };
+        store.add_events(
+            rem.version_id,
+            &[semantic::SemEvent::detected(
+                "block-moved-across-files",
+                &rem.func.name,
+                &out_detail,
+                score,
+            )],
+        )?;
+        store.add_events(
+            add.version_id,
+            &[semantic::SemEvent::detected(
+                "block-moved-across-files",
+                &add.func.name,
+                &in_detail,
+                score,
+            )],
+        )?;
+        made += 1;
+    }
+    Ok(made)
 }
 
 // Records the current state of a file as a snapshot version, even when that
@@ -194,11 +387,22 @@ pub fn capture_snapshot(
     Ok(())
 }
 
-// Walks a folder and captures everything in it. Used for the initial scan
-// when watching starts and to sweep up a directory that appeared in a burst.
-// The .git folder and the store itself (if it sits inside the root) are
-// never captured.
+// Walks a folder and captures everything in it, then runs the
+// cross-file move check over the scan as one capture window. Used for
+// the initial scan when watching starts and to sweep up a directory
+// that appeared in a burst. The .git folder and the store itself (if
+// it sits inside the root) are never captured.
 pub fn scan_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
+    let (count, batch) = scan_tree_ids(store, root)?;
+    cross_file_moves(store, &batch)?;
+    Ok(count)
+}
+
+// The scan without the cross-file check, returning the captured
+// version ids, for callers that fold more captures into the same
+// window before checking (the watcher, after a directory burst, has
+// deletions of its own to add).
+pub fn scan_tree_ids(store: &mut Store, root: &Path) -> io::Result<(usize, Vec<i64>)> {
     let store_dir = store.dir().to_path_buf();
     let mut count = 0;
     let walker = WalkBuilder::new(root)
@@ -219,18 +423,20 @@ pub fn scan_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
             true
         })
         .build();
+    let mut batch: Vec<i64> = Vec::new();
     for entry in walker {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
         };
         if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            if let Outcome::Captured(_) = capture_path(store, root, entry.path())? {
+            if let Outcome::Captured(id) = capture_path(store, root, entry.path())? {
                 count += 1;
+                batch.push(id);
             }
         }
     }
-    Ok(count)
+    Ok((count, batch))
 }
 
 // What a folder rewind did, per file. started_at is the moment the

@@ -1,0 +1,8 @@
+{
+  "language": "python",
+  "source": "pointgoblin/backend/app/events.py, errors.py",
+  "group": "cross-file",
+  "from_name": "events.py",
+  "to_name": "errors.py",
+  "expected": []
+}

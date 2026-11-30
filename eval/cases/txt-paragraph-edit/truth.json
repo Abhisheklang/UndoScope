@@ -1,0 +1,10 @@
+{
+  "language": "text",
+  "source": "hand-written notes fixture",
+  "expected": [
+    {
+      "kind": "paragraph-edited",
+      "subject": "The workshop runs on Saturday morning at the library hall..."
+    }
+  ]
+}
