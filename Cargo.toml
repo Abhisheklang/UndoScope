@@ -1,6 +1,6 @@
 [package]
 name = "undoscope"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "Local file history that explains what changed, not just that it changed"
 license = "MIT"

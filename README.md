@@ -151,7 +151,7 @@ its own README:
 
 Three ways, in the order most people will want them:
 
-- Release binaries: the v1.2.0 release on GitHub carries one binary
+- Release binaries: the v1.2.1 release on GitHub carries one binary
   per platform: Linux x86_64, Windows x86_64, macOS arm64 and macOS
   x86_64. Download one, put it somewhere on your PATH, run it. The
   binaries are unsigned, so macOS wants a right-click and Open the

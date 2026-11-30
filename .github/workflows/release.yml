@@ -63,7 +63,7 @@ jobs:
         with:
           files: dist/*
           body: |
-            UndoScope v1.2.0: local file history that names what changed.
+            UndoScope ${{ github.ref_name }}: local file history that names what changed.
 
             This release adds the periodic watcher sweep (changes whose
             filesystem events were lost are picked up on a 30 second
