@@ -1,4 +1,5 @@
 use crate::diff;
+use crate::semantic;
 use crate::store::{now_millis, Store};
 use ignore::WalkBuilder;
 use std::fs;
@@ -46,6 +47,7 @@ pub fn capture_path(store: &mut Store, root: &Path, abs: &Path) -> io::Result<Ou
                     None,
                     now_millis(),
                 )?;
+                store.add_events(id, &[semantic::file_deleted()])?;
                 Ok(Outcome::Deleted(id))
             }
             _ => Ok(Outcome::Unchanged),
@@ -99,7 +101,7 @@ fn record(
         None => (None, None),
     };
     let hash = store.put_blob(bytes)?;
-    store.add_version(
+    let id = store.add_version(
         rel,
         Some(&hash),
         bytes.len() as i64,
@@ -107,7 +109,51 @@ fn record(
         added,
         removed,
         now_millis(),
-    )
+    )?;
+    attach_events(store, id, rel, bytes, kind, prev)?;
+    Ok(id)
+}
+
+// Semantic events for a version, recorded alongside it. A created file
+// gets a file-created event, plus a file-renamed event when its content
+// matches a file that was deleted, which is the only evidence a rename
+// leaves. A modified code file gets the events the tree comparison
+// finds; anything else gets none and keeps its line counts.
+fn attach_events(
+    store: &Store,
+    version_id: i64,
+    rel: &str,
+    bytes: &[u8],
+    kind: &str,
+    prev: Option<&crate::store::Version>,
+) -> io::Result<()> {
+    match kind {
+        "created" => {
+            let mut events = vec![semantic::file_created()];
+            let hash = blake3::hash(bytes).to_hex().to_string();
+            if let Some(old_path) = store.deleted_path_for_hash(&hash, rel)? {
+                events.push(semantic::file_renamed(&old_path));
+            }
+            store.add_events(version_id, &events)
+        }
+        "modified" => {
+            let events = match prev {
+                Some(p) => match &p.hash {
+                    Some(old_hash) => store
+                        .read_blob(old_hash)
+                        .map(|old| semantic::analyze(rel, &old, bytes))
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                },
+                None => Vec::new(),
+            };
+            if events.is_empty() {
+                return Ok(());
+            }
+            store.add_events(version_id, &events)
+        }
+        _ => Ok(()),
+    }
 }
 
 // Records the current state of a file as a snapshot version, even when that

@@ -1,0 +1,12 @@
+/home/hatch/workspace/undoscope/app/eval/cases/ts-body-change/after.ts --- TypeScript
+ 27      try {
+ 28        const u = new URL(rawUrl);
+ 29        if (u.pathname.endsWith("/")) return u.toString();
+ 30        const last = u.pathname.slice(u.pathname.lastIndexOf("/") + 1);
+ 31        if (!last.includes(".")) {
+    31     if (!last.includes(".") && last.length > 0) {
+    32       u.pathname += "/";
+    33       return u.toString();
+    34     }
+    35     return u.toString();
+

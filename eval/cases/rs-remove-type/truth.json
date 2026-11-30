@@ -1,0 +1,10 @@
+{
+  "language": "rust",
+  "source": "undoscope/src/store.rs",
+  "expected": [
+    {
+      "kind": "type-removed",
+      "subject": "Version"
+    }
+  ]
+}

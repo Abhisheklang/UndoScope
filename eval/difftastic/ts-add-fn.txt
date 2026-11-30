@@ -1,0 +1,12 @@
+/home/hatch/workspace/undoscope/app/eval/cases/ts-add-fn/after.ts --- TypeScript
+ 37        return rawUrl;
+ 38      }
+ 39    }
+    41 export function isAbsoluteUrl(raw: string): boolean {
+    42   return raw.startsWith("http://") || raw.startsWith("https://");
+    43 }
+    44 
+    45 
+    46 export function normalizeUrl(raw: string): string | null {
+    47   try {
+

@@ -1,0 +1,20 @@
+/home/hatch/workspace/undoscope/app/eval/cases/rs-remove-type/after.rs --- Rust
+  7    // A store is a directory holding two things: blobs/ with one file per unique
+  8    // piece of content (named by its BLAKE3 hash), and index.db, a SQLite file
+  9    // that remembers which file had which content when.
+ 10    
+ 11    #[derive(Debug, Clone)]
+ 12    pub struct Version {
+ 13        pub id: i64,
+ 14        pub path: String,
+ 15        pub hash: Option<String>,
+ 16        pub size: i64,
+ 17        pub captured_at: i64, // unix millis
+ 18        pub kind: String,     // created, modified, deleted, snapshot
+ 19        pub lines_added: Option<i64>,
+ 20        pub lines_removed: Option<i64>,
+ 21    }
+    12 #[derive(Debug, Default)]
+    13 pub struct Stats {
+    14     pub files: i64,
+

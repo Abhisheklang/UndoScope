@@ -1,0 +1,10 @@
+{
+  "language": "python",
+  "source": "pointgoblin/backend/app/events.py",
+  "expected": [
+    {
+      "kind": "type-added",
+      "subject": "PresenceEntry"
+    }
+  ]
+}

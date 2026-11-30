@@ -1,0 +1,12 @@
+/home/hatch/workspace/undoscope/app/eval/cases/rs-add-fn/after.rs --- Rust
+43            format!("{:.2} GB", n / (1024.0 * 1024.0 * 1024.0))
+44        }
+45    }
+   47 pub fn days_since(millis: i64) -> i64 {
+   48     millis.div_euclid(86_400_000)
+   49 }
+   50 
+   51 
+   52 #[cfg(test)]
+   53 mod tests {
+

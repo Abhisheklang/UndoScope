@@ -1,0 +1,10 @@
+/home/hatch/workspace/undoscope/app/eval/cases/ts-change-import/after.ts --- TypeScript
+  1    // The Quarry crawler: robots.txt aware, per-host politeness delays, small
+  2    // per-host concurrency, breadth-first inside an allowlisted path prefix.
+  3    // Hand-written — no crawl libraries.
+  4    import { extractPage } from "./text.ts";
+     4 import { extractPage, cleanText } from "./text.ts";
+     6 export interface CrawledPage {
+     7   url: string;
+     8   source: string;
+

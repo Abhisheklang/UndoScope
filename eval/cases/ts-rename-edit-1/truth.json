@@ -1,0 +1,12 @@
+{
+  "language": "typescript",
+  "source": "quarry/src/crawler.ts",
+  "expected": [
+    {
+      "kind": "function-renamed",
+      "subject": "normalizeUrl",
+      "to": "normaliseUrl"
+    }
+  ],
+  "group": "rename-plus-edit"
+}
