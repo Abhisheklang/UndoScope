@@ -1182,6 +1182,11 @@ fn do_prune(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     if days.is_none() && max_mb.is_none() {
         return bad("set at least one retention rule: an age in days, or a size cap in MB");
     }
+    // A negative age puts the cutoff in the future and would prune
+    // nearly everything; the form's min=0 does not stop a crafted post.
+    if days.is_some_and(|d| d < 0) || max_mb.is_some_and(|m| m < 0) {
+        return bad("retention rules cannot be negative");
+    }
     let older_than = days.map(|d| crate::store::now_millis() - d * 86_400_000);
     let cap = max_mb.map(|m| m * 1024 * 1024);
     let report = store.prune(older_than, cap).map_err(|e| (500, e.to_string()))?;
@@ -1257,12 +1262,46 @@ pub fn parse_moment(s: &str) -> Option<i64> {
     let year: i64 = d.next()?.parse().ok()?;
     let month: i64 = d.next()?.parse().ok()?;
     let day: i64 = d.next()?.parse().ok()?;
+    if d.next().is_some() {
+        return None;
+    }
     let mut t = time.split(':');
     let hour: i64 = t.next()?.parse().ok()?;
     let min: i64 = t.next()?.parse().ok()?;
     let sec: i64 = t.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if t.next().is_some() {
+        return None;
+    }
+    // Every field must be in range. Without this, an impossible date
+    // like 2026-13-40T25:99 rolled over into a different real moment
+    // and a rewind silently went there instead of failing.
+    if !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&min)
+        || !(0..60).contains(&sec)
+    {
+        return None;
+    }
     let days = days_from_civil(year, month, day);
     Some(((days * 86_400 + hour * 3600 + min * 60 + sec) * 1000) as i64)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
 }
 
 // The inverse of the civil-from-days conversion in timefmt.
@@ -1290,6 +1329,21 @@ mod tests {
             Some(1_795_996_805_000)
         );
         assert_eq!(parse_moment("not a date"), None);
+    }
+
+    #[test]
+    fn moment_parsing_rejects_impossible_dates_and_times() {
+        // Out-of-range fields must fail, not roll over into a
+        // different moment: a rewind goes where this returns.
+        assert_eq!(parse_moment("2026-13-40T25:99"), None);
+        assert_eq!(parse_moment("2026-00-00T00:00"), None);
+        assert_eq!(parse_moment("2026-02-30T00:00"), None);
+        assert_eq!(parse_moment("2026-11-30T24:00"), None);
+        assert_eq!(parse_moment("2026-11-30T00:60"), None);
+        // Leap years: 2028 is one, 2026 and 2100 are not.
+        assert!(parse_moment("2028-02-29T00:00").is_some());
+        assert_eq!(parse_moment("2026-02-29T00:00"), None);
+        assert_eq!(parse_moment("2100-02-29T00:00"), None);
     }
 
     #[test]

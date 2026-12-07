@@ -2,7 +2,7 @@
 name = "undoscope"
 version = "2.1.0"
 edition = "2021"
-description = "Local file history that explains what changed, not just that it changed"
+description = "Local file history for a folder, with named events for code and prose changes"
 license = "MIT"
 
 [lib]

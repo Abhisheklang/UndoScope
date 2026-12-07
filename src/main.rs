@@ -117,11 +117,15 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
             }
             "--store" => {
                 i += 1;
-                args.store = rest.get(i).map(PathBuf::from);
+                args.store = Some(
+                    rest.get(i)
+                        .map(PathBuf::from)
+                        .ok_or("--store needs a directory")?,
+                );
             }
             "--kind" => {
                 i += 1;
-                args.kind = rest.get(i).cloned();
+                args.kind = Some(rest.get(i).cloned().ok_or("--kind needs a kind")?);
             }
             "--version" => {
                 i += 1;
@@ -147,7 +151,11 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
             }
             "--at" => {
                 i += 1;
-                args.at = rest.get(i).cloned();
+                args.at = Some(
+                    rest.get(i)
+                        .cloned()
+                        .ok_or("--at needs a time or a moment name")?,
+                );
             }
             "--older-than-days" => {
                 i += 1;
@@ -165,9 +173,28 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
                         .ok_or("--max-mb needs a number")?,
                 );
             }
+            // Anything else starting with -- is a mistyped option, not
+            // a path: taking it as a path made `timeline --bogus` print
+            // "no versions recorded" for a folder that has versions.
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option '{other}'"));
+            }
             other => args.positional.push(other.to_string()),
         }
         i += 1;
+    }
+    // Negative values for these are never what was meant: a negative
+    // age puts the prune cutoff in the future and removes nearly
+    // every removable version, and a negative limit means "no limit"
+    // to SQLite, not a small limit.
+    if args.limit < 0 {
+        return Err("--limit needs a number, 0 or more".to_string());
+    }
+    if args.older_than_days.is_some_and(|d| d < 0) {
+        return Err("--older-than-days needs a number of days, 0 or more".to_string());
+    }
+    if args.max_mb.is_some_and(|m| m < 0) {
+        return Err("--max-mb needs a size in MB, 0 or more".to_string());
     }
     Ok(args)
 }
@@ -290,7 +317,12 @@ fn cmd_timeline(args: Args) -> io::Result<()> {
         None => store.recent_versions(None, args.limit)?,
     };
     if versions.is_empty() {
-        println!("no versions recorded");
+        // Name the path when one was given: the bare message reads as
+        // "the store is empty" when the path is simply wrong.
+        match args.positional.first() {
+            Some(given) => println!("no versions recorded for {given}"),
+            None => println!("no versions recorded"),
+        }
         return Ok(());
     }
     for v in versions {
@@ -507,12 +539,26 @@ fn cmd_diff(args: Args) -> io::Result<()> {
 fn cmd_show(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let store = open_store(&store_dir, false, false)?;
+    // The path is part of the command, as it is for restore: without
+    // this check a mistyped path printed another file's content with
+    // no sign anything was wrong.
+    let given = args
+        .positional
+        .first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "show needs a path"))?;
     let version_id = args
         .version
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "show needs --version <id>"))?;
     let target = store
         .version_by_id(version_id)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such version"))?;
+    let rel = rel_of(&store, given);
+    if target.path != rel {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("version {version_id} belongs to {}, not {rel}", target.path),
+        ));
+    }
     match &target.hash {
         Some(hash) => {
             let bytes = store.read_content(hash)?;

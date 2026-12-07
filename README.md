@@ -1,10 +1,9 @@
 # UndoScope
 
 UndoScope keeps a local history of a folder: every version of every file,
-stored by content hash on your own machine. It covers the space git and
-backup tools leave open. Git only knows what you committed, backup only
-knows whole snapshots, and neither can tell you what a file looked like
-twenty minutes ago or what changed in it.
+stored by content hash on your own machine. That includes the versions
+between git commits and between backup snapshots, so you can see what a
+file looked like twenty minutes ago and what changed in it.
 
 The timeline does not stop at line counts. For Rust, TypeScript/
 JavaScript and Python files it names what changed in the code: a function
@@ -12,8 +11,8 @@ renamed, a parameter added, a block moved. Markdown and plain text files
 get the same treatment in prose terms: a heading renamed, a paragraph
 edited, a section moved. A function that moves to another file is
 reported as one move, on both files, not as a deletion and an unrelated
-addition. Anything it cannot name gets an honestly labelled line diff
-instead.
+addition. Anything it cannot name gets a line diff instead, labelled as
+a line diff.
 
 ![The timeline, with changes named as events](screenshots/timeline-light.png)
 
@@ -81,8 +80,8 @@ project measures itself against. A same-corpus storage run against it
 was not possible in the environment UndoScope was built in: it is a
 Tauri desktop app and needs system webview libraries and a desktop
 session that a headless VM does not have, so no storage numbers for it
-are claimed here. What can be compared honestly is the design, from
-its own README:
+are claimed here. What can be compared is the design, from its own
+README:
 
 - Both tools use a content-addressed store with a SQLite index.
   ZFileTimeMachine dedups at file level and hashes with SHA-256;
@@ -155,7 +154,7 @@ The home page: the file list, store size and dedup ratio.
   store compresses exactly like a plain one. Capture, restore and
   the web UI work as usual once the store is unlocked at startup; a
   wrong passphrase fails cleanly with "the passphrase did not unlock
-  this store". Read the threat model in the honest limits before
+  this store". Read the threat model in the limits section before
   relying on it: the index is not encrypted, so paths, times, sizes,
   content hashes and event metadata stay readable. Only the contents
   are protected.
@@ -177,7 +176,7 @@ A version page: what changed, the diff, and the content itself.
   timeline and the same words: `renamed the heading `Setup` to
   `Setup steps``, `edited the paragraph ...`, `moved the section
   `Roadmap``. A paragraph rewritten beyond recognition is reported
-  honestly as a removal plus an addition, not dressed up as an edit.
+  as a removal plus an addition, not as an edit.
 - Cross-file moves: when a function leaves one file and a highly
   similar one arrives in another file in the same capture window
   (one scan, or one burst of saves), both versions say so: `moved
@@ -257,7 +256,7 @@ Search finds versions and events across the whole history.
   queue before running, so macOS verification currently stands on
   green macOS runs of this same codebase from earlier the same day.
   That is not the same as a long soak on a physical machine, and
-  the honest limits below say so.
+  the limits below say so.
 
 ## Usage
 
@@ -332,7 +331,7 @@ cargo test
 cargo run --release --bin eval
 ```
 
-The test suite is 90 tests, all passing: capture round-trips,
+The test suite is 102 tests, all passing: capture round-trips,
 restore and rewind undo, retention, chunking (bounds, reassembly,
 the repetitive-content case, the one-byte-insert resync property),
 the store migrations, multi-folder mode, the encrypted round-trip
@@ -348,12 +347,12 @@ scores the semantic engine against the labelled corpora in
 in CI on Linux, Windows and macOS on every push, with the same
 scores on every platform where the job runs.
 
-## Honest limits
+## Limits
 
 - Semantic events cover Rust, TypeScript/JavaScript and Python for
   code, and Markdown and plain text for prose. Other languages,
   unparsable code and files over 8 MB get the plain line diff,
-  honestly labelled.
+  labelled as a line diff.
 - Renames and moves are similarity guesses with a confidence, and
   they will sometimes be wrong. A renamed type reads as a removal
   plus an addition, not a rename.
