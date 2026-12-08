@@ -542,9 +542,9 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .version .meta{display:flex;gap:12px;flex-wrap:wrap;align-items:baseline}
 .kind{font-weight:600}
 .events{margin:8px 0 0;padding-left:20px;color:var(--muted)}
-button,.btn{display:inline-block;border:1px solid var(--border);background:var(--bg);color:var(--text);
+button{display:inline-block;border:1px solid var(--border);background:var(--bg);color:var(--text);
   border-radius:6px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer}
-button.primary,.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text)}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text)}
 button.danger{color:var(--danger)}
 input,select{border:1px solid var(--border);background:var(--bg);color:var(--text);
   border-radius:6px;padding:6px 8px;font:inherit;font-size:13px}
@@ -839,21 +839,36 @@ fn file_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
             } else {
                 String::new()
             };
-            let mut options = String::new();
-            for v in &versions {
-                options.push_str(&format!(
-                    "<option value=\"{}\">version #{} - {} - {}</option>",
-                    v.id,
+            // The list runs newest first. Both selects used to default
+            // to that first entry, so pressing Compare untouched asked
+            // for a version against itself and landed on the "pick two
+            // different versions" error. The defaults now name a real
+            // comparison: oldest in From, newest in To.
+            let mut from_options = String::new();
+            let mut to_options = String::new();
+            for (i, v) in versions.iter().enumerate() {
+                let label = format!(
+                    "version #{} - {} - {}",
                     v.id,
                     esc(&v.kind),
                     esc(&fmt_ts(v.captured_at))
+                );
+                let from_sel = if i == versions.len() - 1 { " selected" } else { "" };
+                let to_sel = if i == 0 { " selected" } else { "" };
+                from_options.push_str(&format!(
+                    "<option value=\"{}\"{from_sel}>{label}</option>",
+                    v.id
+                ));
+                to_options.push_str(&format!(
+                    "<option value=\"{}\"{to_sel}>{label}</option>",
+                    v.id
                 ));
             }
             body.push_str(&format!(
                 "<h2>Compare two versions</h2>\
                  <form method=\"get\" action=\"/compare\">{sel_field}<input type=\"hidden\" name=\"path\" value=\"{}\">\
-                 <label for=\"from\">From</label><select id=\"from\" name=\"from\">{options}</select>\
-                 <label for=\"to\">To</label><select id=\"to\" name=\"to\">{options}</select>\
+                 <label for=\"from\">From</label><select id=\"from\" name=\"from\">{from_options}</select>\
+                 <label for=\"to\">To</label><select id=\"to\" name=\"to\">{to_options}</select>\
                  <p><button type=\"submit\">Compare</button></p></form>",
                 esc(path)
             ));
@@ -1187,8 +1202,8 @@ fn do_prune(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     if days.is_some_and(|d| d < 0) || max_mb.is_some_and(|m| m < 0) {
         return bad("retention rules cannot be negative");
     }
-    let older_than = days.map(|d| crate::store::now_millis() - d * 86_400_000);
-    let cap = max_mb.map(|m| m * 1024 * 1024);
+    let older_than = days.map(|d| crate::store::age_cutoff(d, crate::store::now_millis()));
+    let cap = max_mb.map(crate::store::mb_cap);
     let report = store.prune(older_than, cap).map_err(|e| (500, e.to_string()))?;
     let kept = if report.kept_pinned > 0 {
         format!(
@@ -1284,8 +1299,13 @@ pub fn parse_moment(s: &str) -> Option<i64> {
     {
         return None;
     }
+    // The arithmetic runs in i128 and converts only if the moment
+    // fits in i64 millis. In plain i64 a year like 999999999 overflowed
+    // the multiplication: debug builds panicked, and a release build
+    // wrapped to a different real moment a rewind would silently use.
     let days = days_from_civil(year, month, day);
-    Some(((days * 86_400 + hour * 3600 + min * 60 + sec) * 1000) as i64)
+    let millis = (days * 86_400 + (hour * 3600 + min * 60 + sec) as i128) * 1000;
+    i64::try_from(millis).ok()
 }
 
 fn days_in_month(year: i64, month: i64) -> i64 {
@@ -1304,9 +1324,13 @@ fn days_in_month(year: i64, month: i64) -> i64 {
     }
 }
 
-// The inverse of the civil-from-days conversion in timefmt.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
+// The inverse of the civil-from-days conversion in timefmt. It
+// computes in i128 so a year far outside the i64-millis range cannot
+// overflow on the way; parse_moment rejects what does not fit.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i128 {
+    let y = if m <= 2 { y - 1 } else { y } as i128;
+    let m = m as i128;
+    let d = d as i128;
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let mp = if m > 2 { m - 3 } else { m + 9 };
@@ -1344,6 +1368,16 @@ mod tests {
         assert!(parse_moment("2028-02-29T00:00").is_some());
         assert_eq!(parse_moment("2026-02-29T00:00"), None);
         assert_eq!(parse_moment("2100-02-29T00:00"), None);
+    }
+
+    #[test]
+    fn moment_parsing_rejects_moments_outside_the_i64_range() {
+        // A year this large has no i64-millis moment. It must fail,
+        // not overflow into some other real moment.
+        assert_eq!(parse_moment("999999999-01-01T00:00"), None);
+        assert_eq!(parse_moment("9223372036854775807-01-01T00:00"), None);
+        // The far end of the four-digit years still parses.
+        assert!(parse_moment("9999-12-31T23:59").is_some());
     }
 
     #[test]

@@ -715,8 +715,8 @@ fn cmd_prune(args: Args) -> io::Result<()> {
     let mut store = open_store(&store_dir, false, false)?;
     let older_than = args
         .older_than_days
-        .map(|d| undoscope::store::now_millis() - d * 86_400_000);
-    let cap = args.max_mb.map(|m| m * 1024 * 1024);
+        .map(|d| undoscope::store::age_cutoff(d, undoscope::store::now_millis()));
+    let cap = args.max_mb.map(undoscope::store::mb_cap);
     let report = store.prune(older_than, cap)?;
     println!(
         "pruned {} versions and {} chunks, freed {}",

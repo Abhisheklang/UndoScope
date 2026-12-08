@@ -900,10 +900,14 @@ impl Store {
             Some(p) => (
                 format!(
                     "SELECT {} FROM versions v JOIN files f ON f.id = v.file_id
-                     WHERE f.path = ?1 OR f.path LIKE ?2 ORDER BY v.id DESC LIMIT ?3",
+                     WHERE f.path = ?1 OR f.path LIKE ?2 ESCAPE '\\' ORDER BY v.id DESC LIMIT ?3",
                     Self::VERSION_COLS
                 ),
-                (p.to_string(), format!("{}/%", p.trim_end_matches('/')), limit),
+                (
+                    p.to_string(),
+                    format!("{}/%", like_escape(p.trim_end_matches('/'))),
+                    limit,
+                ),
             ),
             None => (
                 format!(
@@ -1009,11 +1013,11 @@ impl Store {
                  JOIN versions v ON v.id = e.version_id
                  JOIN files f ON f.id = v.file_id
                  WHERE (?1 IS NULL OR e.kind = ?1)
-                   AND (?2 IS NULL OR e.subject LIKE ?3 OR e.detail LIKE ?3)
+                   AND (?2 IS NULL OR e.subject LIKE ?3 ESCAPE '\\' OR e.detail LIKE ?3 ESCAPE '\\')
                  ORDER BY e.version_id DESC LIMIT ?4",
             )
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        let like = text.map(|t| format!("%{t}%"));
+        let like = text.map(|t| format!("%{}%", like_escape(t)));
         let rows = stmt
             .query_map(params![kind, text, like, limit], |row| {
                 Ok(EventHit {
@@ -1837,6 +1841,21 @@ impl Store {
     }
 }
 
+// Escapes the three characters SQLite's LIKE treats specially, for
+// use with ESCAPE '\'. Search text and path prefixes are literal
+// text to the person typing them: without this, searching for "%"
+// matched every event in the store and "_" matched any one character.
+fn like_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 // A moment name is a label, not a path and not a timestamp: words,
 // digits, spaces and a little punctuation, up to 64 characters, and
 // never all digits, so it can never be mistaken for the unix time a
@@ -1853,9 +1872,48 @@ pub fn valid_moment_name(name: &str) -> bool {
         .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
 }
 
+// The cutoff a prune age in days names, and the byte cap a prune
+// size in MB names. Both saturate instead of overflowing: an age so
+// large its span has no i64 value names a cutoff before everything
+// (nothing is that old, so nothing is pruned by age), and a cap that
+// large is a cap nothing exceeds. In plain arithmetic the products
+// overflowed: debug builds panicked, and a release build wrapped the
+// cutoff into the future, where a prune would remove nearly every
+// removable version.
+pub fn age_cutoff(days: i64, now: i64) -> i64 {
+    match days.checked_mul(86_400_000) {
+        Some(span) => now.checked_sub(span).unwrap_or(i64::MIN),
+        None => i64::MIN,
+    }
+}
+
+pub fn mb_cap(mb: i64) -> i64 {
+    mb.checked_mul(1024 * 1024).unwrap_or(i64::MAX)
+}
+
 pub fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{age_cutoff, mb_cap};
+
+    #[test]
+    fn prune_rules_saturate_instead_of_overflowing() {
+        let now = 1_796_000_000_000;
+        assert_eq!(age_cutoff(0, now), now);
+        assert_eq!(age_cutoff(1, now), now - 86_400_000);
+        // An age whose span overflows i64 is an age nothing reaches:
+        // the cutoff sits before every real version.
+        assert_eq!(age_cutoff(i64::MAX, now), i64::MIN);
+        assert_eq!(age_cutoff(999_999_999_999_999, now), i64::MIN);
+        assert_eq!(mb_cap(0), 0);
+        assert_eq!(mb_cap(2), 2 * 1024 * 1024);
+        assert_eq!(mb_cap(i64::MAX), i64::MAX);
+        assert_eq!(mb_cap(999_999_999_999_999), i64::MAX);
+    }
 }

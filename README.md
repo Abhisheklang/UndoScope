@@ -331,7 +331,7 @@ cargo test
 cargo run --release --bin eval
 ```
 
-The test suite is 102 tests, all passing: capture round-trips,
+The test suite is 105 tests, all passing: capture round-trips,
 restore and rewind undo, retention, chunking (bounds, reassembly,
 the repetitive-content case, the one-byte-insert resync property),
 the store migrations, multi-folder mode, the encrypted round-trip

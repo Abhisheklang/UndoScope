@@ -79,6 +79,20 @@ fn search_by_symbol_finds_the_events_that_name_it() {
 }
 
 #[test]
+fn search_text_is_literal_not_a_like_pattern() {
+    let (_root, store) = build_history("literal");
+    // No event subject or detail contains a percent sign or an
+    // underscore, so a literal search finds nothing. As raw LIKE
+    // patterns, "%" matched every event and "_" any single character.
+    assert!(store.search_events(None, Some("%"), 10).unwrap().is_empty());
+    assert!(store.search_events(None, Some("_"), 10).unwrap().is_empty());
+    assert!(store.search_events(None, Some("\\"), 10).unwrap().is_empty());
+    // Ordinary text still matches, so the escaping did not blunt the
+    // search itself.
+    assert!(!store.search_events(None, Some("greet"), 10).unwrap().is_empty());
+}
+
+#[test]
 fn content_search_reaches_old_versions() {
     let (root, mut store) = setup("content");
     let file = root.join("notes.txt");
