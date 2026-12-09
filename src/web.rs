@@ -957,7 +957,7 @@ fn version_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
         String::new()
     };
     body.push_str(&format!(
-        "<h2>Restore</h2><p>Restoring puts this file back to this version. The state it is in now is captured as a snapshot version first, so this restore can itself be undone. Nothing is written until you have seen the preview and confirmed it.</p>\
+        "<h2>Restore</h2><p>The state it is in now is captured as a snapshot version first, so this restore can itself be undone. Nothing is written until you have seen the preview and confirmed it.</p>\
          <form method=\"get\" action=\"/restore-preview\">{sel_field}<input type=\"hidden\" name=\"version\" value=\"{}\"><button type=\"submit\" class=\"primary\">Preview this restore</button></form>",
         v.id
     ));

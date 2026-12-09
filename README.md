@@ -16,7 +16,6 @@ a line diff.
 
 ![The timeline, with changes named as events](screenshots/timeline-light.png)
 
-The timeline: every version of a file, with the changes named.
 
 The store dedups at chunk level, so a small edit to a large file stores
 only the chunks that changed, and chunks are stored compressed whenever
@@ -123,7 +122,6 @@ README:
 
 ![The home page, file list and store stats](screenshots/home-light.png)
 
-The home page: the file list, store size and dedup ratio.
 - Content-addressed storage: each unique content is stored once, by
   its BLAKE3 hash, no matter how many files or versions share it.
   Contents are cut into chunks first (content-defined chunking,
@@ -171,7 +169,6 @@ The home page: the file list, store size and dedup ratio.
 
 ![A version page with its diff and content](screenshots/version-light.png)
 
-A version page: what changed, the diff, and the content itself.
 - Prose events for Markdown and plain text files, in the same
   timeline and the same words: `renamed the heading `Setup` to
   `Setup steps``, `edited the paragraph ...`, `moved the section
@@ -191,7 +188,6 @@ A version page: what changed, the diff, and the content itself.
 
 ![Search across the whole history](screenshots/search-light.png)
 
-Search finds versions and events across the whole history.
 - `restore` puts a file back to any recorded version. The current
   state is captured as a snapshot first, so a restore can itself be
   undone by restoring to that snapshot. `restore --dry-run` shows
@@ -248,15 +244,17 @@ Search finds versions and events across the whole history.
   unsigned: macOS wants a right-click and Open the first time, and
   Windows may show its SmartScreen prompt.
 - What is verified where: Linux is the development platform and is
-  verified end to end by hand. Windows and macOS are verified by CI
-  on real runners (GitHub Actions windows-latest and macos-latest):
-  the release build, the full test suite and the semantic eval run
-  there on every push. Windows is green on the current code. The
-  current code's macOS job has so far been cancelled in GitHub's
-  queue before running, so macOS verification currently stands on
-  green macOS runs of this same codebase from earlier the same day.
-  That is not the same as a long soak on a physical machine, and
-  the limits below say so.
+  verified end to end by hand, and its CI job is green on the
+  current code. Windows and macOS are checked by CI on real runners
+  (GitHub Actions windows-latest and macos-latest): the release
+  build, the full test suite and the semantic eval are set to run
+  there on every push. On the current code the Windows job's
+  test-suite step fails (the release build passes, and the failure
+  predates the current code), so the eval step is skipped there.
+  The macOS job completed green on the latest run of this code,
+  after an earlier run of it was cancelled in GitHub's queue
+  before running. That is not the same as a long soak on a
+  physical machine, and the limits below say so.
 
 ## Usage
 
@@ -322,7 +320,6 @@ DESIGN.md says exactly that.
 
 ![The timeline in the dark theme](screenshots/timeline-dark.png)
 
-The same timeline in the dark theme.
 
 ## Checking the numbers
 
@@ -417,9 +414,13 @@ scores on every platform where the job runs.
   that arrive from another site's pages, so a page you happen to
   visit can neither drive it nor read it through a domain name
   pointed at your machine. Do not expose it.
-- Windows and macOS are verified by CI on GitHub's runners
+- Windows and macOS are checked by CI on GitHub's runners
   (release build, full test suite, eval), not by a long soak on
-  physical machines. Watcher behaviour over weeks of real use on
+  physical machines: on the current code the Windows test-suite
+  step fails there, and the macOS job, green on its latest run,
+  was cancelled in the queue on an earlier one, so platform
+  coverage rests on single CI runs either way. Watcher behaviour
+  over weeks of real use on
   those platforms is still unproven, and the macOS x86_64 binary
   is a cross build from an arm64 runner.
 - The sweep's quick check trusts size and mtime. A tool that

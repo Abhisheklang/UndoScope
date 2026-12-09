@@ -72,9 +72,10 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
 
     let scanned = scan_tree(store, &root)?;
     println!(
-        "undoscope: watching {} ({} files captured in the initial scan)",
+        "undoscope: watching {} ({} file{} captured in the initial scan)",
         root.display(),
-        scanned
+        scanned,
+        if scanned == 1 { "" } else { "s" }
     );
     println!("undoscope: store at {}", store_dir.display());
     println!("undoscope: Ctrl-C to stop");
