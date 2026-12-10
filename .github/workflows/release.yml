@@ -89,7 +89,7 @@ jobs:
 
             This release adds chunk-level dedup (a small edit to a large
             file stores only the chunks that changed; a 24 MiB file
-            edited 50 times is held in about 26 MB instead of 1.26 GB of
+            edited 50 times is held in about 1.3 MB instead of 1.26 GB of
             whole copies), whole-machine mode (one process watching the
             folders in a config file, each with its own store, the web
             UI switching between them), and an optional encrypted store

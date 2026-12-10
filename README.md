@@ -57,7 +57,7 @@ they can be re-run.
   accounts for most of that: the same chunks stored uncompressed
   take 25,895,193 bytes. Compression takes the rest, because a chunk
   of numbered log lines squeezes to a small fraction of its size.
-- Event accuracy: on a labelled corpus of 40 real code edits, the
+- Event accuracy: on a labelled corpus of 36 real code edits producing 40 labelled events, the
   semantic engine scored 100% precision and 100% recall, including 6
   of 6 rename-plus-edit cases, the case a hash-based approach reads
   as a delete plus an add. On 15 labelled prose cases it scored 18 of
