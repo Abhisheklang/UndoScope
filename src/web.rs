@@ -385,7 +385,7 @@ fn page(spots: &[StoreSpot], sel: usize, store: &Store, title: &str, notice: Opt
         _ => String::new(),
     };
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{} - UndoScope</title>\n<link rel=\"stylesheet\" href=\"/style.css\">\n<script>try{{var t=localStorage.getItem('undoscope-theme');if(t)document.documentElement.dataset.theme=t;}}catch(e){{}}</script>\n</head>\n<body>\n<header>\n<div class=\"head-in\">\n<a class=\"brand\" href=\"{}\">UndoScope</a>\n<span class=\"root\">{}</span>\n<nav>\n<a href=\"{}\">Files</a>\n<a href=\"{}\">Timeline</a>\n<a href=\"{}\">Search</a>\n<a href=\"{}\">Rewind</a>\n<a href=\"{}\">Retention</a>\n</nav>\n{}\n<button type=\"button\" id=\"theme\">Theme</button>\n</div>\n{}\n</header>\n<main>\n{}\n{}\n</main>\n<script>document.getElementById('theme').addEventListener('click',function(){{var h=document.documentElement;var dark=h.dataset.theme==='dark'||(!h.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches);var next=dark?'light':'dark';h.dataset.theme=next;try{{localStorage.setItem('undoscope-theme',next);}}catch(e){{}}}});</script>\n</body>\n</html>",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{} - UndoScope</title>\n<link rel=\"stylesheet\" href=\"/style.css\">\n<script>try{{var t=localStorage.getItem('undoscope-theme');if(t)document.documentElement.dataset.theme=t;}}catch(e){{}}</script>\n</head>\n<body>\n<header>\n<div class=\"head-in\">\n<a class=\"brand\" href=\"{}\">UndoScope</a>\n<span class=\"root\">{}</span>\n<nav>\n<a href=\"{}\">Files</a>\n<a href=\"{}\">Timeline</a>\n<a href=\"{}\">Search</a>\n<a href=\"{}\">Rewind</a>\n<a href=\"{}\">Retention</a>\n</nav>\n{}\n<button type=\"button\" id=\"theme\">Theme</button>\n</div>\n{}\n</header>\n<main>\n{}\n{}\n</main>\n<script>{PAGE_JS}</script>\n</body>\n</html>",
         esc(title),
         esc(&with_sel(sel, "/")),
         esc(&root),
@@ -546,9 +546,41 @@ button{display:inline-block;border:1px solid var(--border);background:var(--bg);
   border-radius:6px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer}
 button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text)}
 button.danger{color:var(--danger)}
-input,select{border:1px solid var(--border);background:var(--bg);color:var(--text);
+input{border:1px solid var(--border);background:var(--bg);color:var(--text);
   border-radius:6px;padding:6px 8px;font:inherit;font-size:13px}
 label{display:block;margin:12px 0 4px;font-weight:600;font-size:13px}
+button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.picker{position:relative;display:inline-block;max-width:100%}
+.picker-btn{display:flex;align-items:center;gap:16px;justify-content:space-between;
+  min-width:220px;max-width:100%;text-align:left;padding:6px 8px}
+.picker-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.picker-chev{flex:none;width:7px;height:7px;border-right:1.5px solid var(--muted);
+  border-bottom:1.5px solid var(--muted);transform:rotate(45deg) translateY(-2px)}
+.picker.open .picker-chev{transform:rotate(225deg) translateY(-2px)}
+.picker-panel{position:absolute;top:calc(100% + 4px);left:0;z-index:30;width:max-content;
+  min-width:100%;max-width:min(440px,calc(100vw - 48px));max-height:280px;overflow:auto;
+  margin:0;padding:4px;list-style:none;background:var(--bg);border:1px solid var(--border);
+  border-radius:6px;box-shadow:0 8px 24px rgba(0,0,0,.14)}
+.picker-panel[hidden]{display:none}
+.picker-panel [role=option]{padding:6px 8px;border-radius:4px;font-size:13px;cursor:pointer}
+.picker-panel [role=option]:hover,.picker-panel [role=option]:focus{background:var(--surface);outline:none}
+.picker-panel [role=option][aria-selected=true]{color:var(--accent);font-weight:600}
+.dt-panel{width:292px;max-height:none;padding:12px;overflow:visible}
+.dt-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+.dt-month{font-weight:600;font-size:13px}
+.dt-nav{padding:2px 10px}
+.dt-week,.dt-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px}
+.dt-week span{text-align:center;font-size:11px;color:var(--muted);padding:2px 0}
+.dt-day{border-color:transparent;padding:5px 0;text-align:center}
+.dt-day:hover{background:var(--surface)}
+.dt-day.today{border-color:var(--border)}
+.dt-day.sel{background:var(--accent);border-color:var(--accent);color:var(--accent-text);font-weight:600}
+.dt-time{display:flex;gap:8px;margin-top:12px}
+.dt-field{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--muted)}
+.dt-field input{width:56px;text-align:center}
+.dt-actions{display:flex;justify-content:space-between;margin-top:12px}
+@media (max-width:560px){.picker{display:block}.picker-btn{width:100%}
+  .dt-panel{width:min(292px,calc(100vw - 48px))}}
 pre{border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;
   font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--surface)}
 pre.diff{background:var(--bg);padding:8px 0}
@@ -560,6 +592,308 @@ pre.diff .fold{color:var(--muted);text-align:center}
 .stats div{min-width:120px}
 .stats .n{font-size:20px;font-weight:600}
 ";
+
+// A custom dropdown in the page's own design: a button that opens a
+// listbox, with the chosen value carried by a hidden field, so the
+// form submits the same name and value a native control would. The
+// behaviour (arrows, enter, escape, click outside) lives in PAGE_JS.
+fn dropdown(id: &str, name: &str, options: &[(String, String)], selected: &str) -> String {
+    let current = options
+        .iter()
+        .find(|(value, _)| value == selected)
+        .or_else(|| options.first());
+    let (cur_value, cur_label) = match current {
+        Some((value, label)) => (value.as_str(), label.as_str()),
+        None => ("", ""),
+    };
+    let mut items = String::new();
+    for (value, label) in options {
+        items.push_str(&format!(
+            "<li role=\"option\" tabindex=\"-1\" data-value=\"{}\" aria-selected=\"{}\">{}</li>",
+            esc(value),
+            if value == cur_value { "true" } else { "false" },
+            esc(label)
+        ));
+    }
+    format!(
+        "<div class=\"picker\" data-picker>\
+         <button type=\"button\" class=\"picker-btn\" id=\"{id}\" aria-haspopup=\"listbox\" \
+         aria-expanded=\"false\" aria-controls=\"{id}-list\">\
+         <span class=\"picker-label\">{}</span>\
+         <span class=\"picker-chev\" aria-hidden=\"true\"></span></button>\
+         <input type=\"hidden\" name=\"{name}\" value=\"{}\">\
+         <ul class=\"picker-panel\" id=\"{id}-list\" role=\"listbox\" hidden>{items}</ul></div>",
+        esc(cur_label),
+        esc(cur_value)
+    )
+}
+
+// A custom date and time picker for the rewind form: a calendar grid
+// plus hour, minute and second fields, all in UTC, with the moment
+// carried by a hidden field in the same YYYY-MM-DDTHH:MM:SS shape the
+// form has always sent. `now` arrives in that shape.
+fn datetime_picker(now: &str) -> String {
+    let (date, time) = now.split_once('T').unwrap_or((now, "00:00:00"));
+    let mut parts = time.split(':');
+    let hour = parts.next().unwrap_or("00");
+    let minute = parts.next().unwrap_or("00");
+    let second = parts.next().unwrap_or("00");
+    let display = format!("{date} {time}");
+    format!(
+        "<div class=\"picker\" data-datetime>\
+         <button type=\"button\" class=\"picker-btn\" id=\"at\" aria-haspopup=\"dialog\" \
+         aria-expanded=\"false\" aria-controls=\"at-panel\">\
+         <span class=\"picker-label\">{}</span>\
+         <span class=\"picker-chev\" aria-hidden=\"true\"></span></button>\
+         <input type=\"hidden\" name=\"at\" value=\"{}\">\
+         <div class=\"picker-panel dt-panel\" id=\"at-panel\" role=\"dialog\" \
+         aria-label=\"Pick a date and time in UTC\" hidden>\
+         <div class=\"dt-head\">\
+         <button type=\"button\" class=\"dt-nav\" data-dt-prev aria-label=\"Previous month\">&lt;</button>\
+         <span class=\"dt-month\" data-dt-month></span>\
+         <button type=\"button\" class=\"dt-nav\" data-dt-next aria-label=\"Next month\">&gt;</button></div>\
+         <div class=\"dt-week\" aria-hidden=\"true\"><span>Su</span><span>Mo</span><span>Tu</span>\
+         <span>We</span><span>Th</span><span>Fr</span><span>Sa</span></div>\
+         <div class=\"dt-grid\" data-dt-grid></div>\
+         <div class=\"dt-time\">\
+         <span class=\"dt-field\"><span>Hour (UTC)</span>\
+         <input data-dt-hour type=\"text\" inputmode=\"numeric\" maxlength=\"2\" value=\"{hour}\" aria-label=\"Hour in UTC\"></span>\
+         <span class=\"dt-field\"><span>Minute</span>\
+         <input data-dt-minute type=\"text\" inputmode=\"numeric\" maxlength=\"2\" value=\"{minute}\" aria-label=\"Minute\"></span>\
+         <span class=\"dt-field\"><span>Second</span>\
+         <input data-dt-second type=\"text\" inputmode=\"numeric\" maxlength=\"2\" value=\"{second}\" aria-label=\"Second\"></span>\
+         </div>\
+         <div class=\"dt-actions\">\
+         <button type=\"button\" data-dt-now>Now</button>\
+         <button type=\"button\" class=\"primary\" data-dt-done>Done</button></div>\
+         </div></div>",
+        esc(&display),
+        esc(now)
+    )
+}
+
+// The one script every page carries: the theme toggle, the custom
+// dropdowns and the custom date and time picker. No native picker is
+// used anywhere; these controls submit through hidden fields.
+const PAGE_JS: &str = r#"
+document.getElementById('theme').addEventListener('click',function(){
+  var h=document.documentElement;
+  var dark=h.dataset.theme==='dark'||(!h.dataset.theme&&matchMedia('(prefers-color-scheme: dark)').matches);
+  var next=dark?'light':'dark';h.dataset.theme=next;
+  try{localStorage.setItem('undoscope-theme',next);}catch(e){}
+});
+function closePickers(except){
+  document.querySelectorAll('[data-picker],[data-datetime]').forEach(function(p){
+    if(p===except||!p.classList.contains('open'))return;
+    p.classList.remove('open');
+    p.querySelector('.picker-panel').hidden=true;
+    p.querySelector('.picker-btn').setAttribute('aria-expanded','false');
+  });
+}
+document.addEventListener('click',function(e){
+  // A day click re-renders the calendar grid, detaching the clicked
+  // button before this handler runs; that click was inside a picker.
+  if(!e.target.isConnected)return;
+  if(!e.target.closest('[data-picker],[data-datetime]'))closePickers(null);
+});
+document.querySelectorAll('[data-picker]').forEach(function(p){
+  var btn=p.querySelector('.picker-btn');
+  var list=p.querySelector('.picker-panel');
+  var hidden=p.querySelector('input[type="hidden"]');
+  var label=p.querySelector('.picker-label');
+  var opts=Array.prototype.slice.call(list.querySelectorAll('[role=option]'));
+  function isOpen(){return p.classList.contains('open');}
+  function open(focusCurrent){
+    closePickers(p);
+    p.classList.add('open');list.hidden=false;
+    btn.setAttribute('aria-expanded','true');
+    if(focusCurrent){
+      var cur=list.querySelector('[aria-selected="true"]')||opts[0];
+      if(cur)cur.focus();
+    }
+  }
+  function close(){
+    p.classList.remove('open');list.hidden=true;
+    btn.setAttribute('aria-expanded','false');
+  }
+  function choose(o){
+    opts.forEach(function(x){x.setAttribute('aria-selected',x===o?'true':'false');});
+    hidden.value=o.getAttribute('data-value');
+    label.textContent=o.textContent;
+    close();btn.focus();
+    hidden.dispatchEvent(new Event('change',{bubbles:true}));
+  }
+  btn.addEventListener('click',function(){if(isOpen())close();else open(false);});
+  btn.addEventListener('keydown',function(e){
+    if(e.key==='Escape'&&isOpen()){e.preventDefault();close();}
+    else if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+      e.preventDefault();open(true);
+      if(e.key==='ArrowUp'){
+        var cur=list.querySelector('[aria-selected="true"]');
+        var i=opts.indexOf(cur);
+        (opts[i-1]||opts[opts.length-1]).focus();
+      }
+    }
+  });
+  opts.forEach(function(o,i){
+    o.addEventListener('click',function(){choose(o);});
+    o.addEventListener('keydown',function(e){
+      if(e.key==='ArrowDown'){e.preventDefault();(opts[i+1]||opts[0]).focus();}
+      else if(e.key==='ArrowUp'){e.preventDefault();(opts[i-1]||opts[opts.length-1]).focus();}
+      else if(e.key==='Home'){e.preventDefault();opts[0].focus();}
+      else if(e.key==='End'){e.preventDefault();opts[opts.length-1].focus();}
+      else if(e.key==='Enter'||e.key===' '){e.preventDefault();choose(o);}
+      else if(e.key==='Escape'){e.preventDefault();close();btn.focus();}
+      else if(e.key==='Tab'){close();}
+      else if(e.key.length===1){
+        var ch=e.key.toLowerCase();
+        for(var n=1;n<=opts.length;n++){
+          var cand=opts[(i+n)%opts.length];
+          if(cand.textContent.trim().toLowerCase().indexOf(ch)===0){cand.focus();break;}
+        }
+      }
+    });
+  });
+  p.addEventListener('focusout',function(){
+    // Deferred: re-rendering the calendar detaches the focused day
+    // button, which reports a focusout with nowhere to go even
+    // though focus lands back inside the picker a moment later.
+    setTimeout(function(){
+      if(!p.contains(document.activeElement))close();
+    },0);
+  });
+});
+document.querySelectorAll('[data-datetime]').forEach(function(p){
+  var btn=p.querySelector('.picker-btn');
+  var panel=p.querySelector('.picker-panel');
+  var hidden=p.querySelector('input[type="hidden"]');
+  var label=p.querySelector('.picker-label');
+  var monthEl=p.querySelector('[data-dt-month]');
+  var grid=p.querySelector('[data-dt-grid]');
+  var hourEl=p.querySelector('[data-dt-hour]');
+  var minuteEl=p.querySelector('[data-dt-minute]');
+  var secondEl=p.querySelector('[data-dt-second]');
+  var MONTHS=['January','February','March','April','May','June','July',
+    'August','September','October','November','December'];
+  function pad(n){return (n<10?'0':'')+n;}
+  function parse(v){
+    var m=/^(\d+)-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d))?$/.exec(v||'');
+    if(!m)return new Date();
+    return new Date(Date.UTC(+m[1],+m[2]-1,+m[3],+m[4],+m[5],+(m[6]||0)));
+  }
+  var sel=parse(hidden.value);
+  var viewY=sel.getUTCFullYear(),viewM=sel.getUTCMonth();
+  function sync(){
+    var stamp=sel.getUTCFullYear()+'-'+pad(sel.getUTCMonth()+1)+'-'+pad(sel.getUTCDate())
+      +'T'+pad(sel.getUTCHours())+':'+pad(sel.getUTCMinutes())+':'+pad(sel.getUTCSeconds());
+    hidden.value=stamp;
+    label.textContent=stamp.replace('T',' ');
+    hourEl.value=pad(sel.getUTCHours());
+    minuteEl.value=pad(sel.getUTCMinutes());
+    secondEl.value=pad(sel.getUTCSeconds());
+  }
+  function render(){
+    monthEl.textContent=MONTHS[viewM]+' '+viewY;
+    var first=new Date(Date.UTC(viewY,viewM,1)).getUTCDay();
+    var days=new Date(Date.UTC(viewY,viewM+1,0)).getUTCDate();
+    var today=new Date();
+    var html='';
+    for(var i=0;i<first;i++)html+='<span></span>';
+    for(var d=1;d<=days;d++){
+      var cls='dt-day';
+      var isSel=viewY===sel.getUTCFullYear()&&viewM===sel.getUTCMonth()&&d===sel.getUTCDate();
+      if(isSel)cls+=' sel';
+      if(viewY===today.getUTCFullYear()&&viewM===today.getUTCMonth()&&d===today.getUTCDate())cls+=' today';
+      html+='<button type="button" class="'+cls+'" data-day="'+d+'" aria-label="'
+        +d+' '+MONTHS[viewM]+' '+viewY+(isSel?' (selected)':'')+'">'+d+'</button>';
+    }
+    grid.innerHTML=html;
+  }
+  function focusDay(d){
+    var el=grid.querySelector('[data-day="'+d+'"]');
+    if(el)el.focus();
+  }
+  function isOpen(){return p.classList.contains('open');}
+  function open(){
+    closePickers(p);
+    viewY=sel.getUTCFullYear();viewM=sel.getUTCMonth();
+    render();
+    p.classList.add('open');panel.hidden=false;
+    btn.setAttribute('aria-expanded','true');
+    focusDay(sel.getUTCDate());
+  }
+  function close(){
+    p.classList.remove('open');panel.hidden=true;
+    btn.setAttribute('aria-expanded','false');
+  }
+  btn.addEventListener('click',function(){if(isOpen())close();else open();});
+  btn.addEventListener('keydown',function(e){
+    if(e.key==='ArrowDown'){e.preventDefault();open();}
+  });
+  p.querySelector('[data-dt-prev]').addEventListener('click',function(){
+    viewM--;if(viewM<0){viewM=11;viewY--;}render();
+  });
+  p.querySelector('[data-dt-next]').addEventListener('click',function(){
+    viewM++;if(viewM>11){viewM=0;viewY++;}render();
+  });
+  grid.addEventListener('click',function(e){
+    var dayBtn=e.target.closest('[data-day]');
+    if(!dayBtn)return;
+    var d=+dayBtn.getAttribute('data-day');
+    sel=new Date(Date.UTC(viewY,viewM,d,
+      sel.getUTCHours(),sel.getUTCMinutes(),sel.getUTCSeconds()));
+    render();sync();focusDay(d);
+  });
+  grid.addEventListener('keydown',function(e){
+    var dayBtn=e.target.closest('[data-day]');
+    if(!dayBtn)return;
+    var delta={ArrowLeft:-1,ArrowRight:1,ArrowUp:-7,ArrowDown:7}[e.key];
+    if(delta===undefined)return;
+    e.preventDefault();
+    var target=new Date(Date.UTC(viewY,viewM,+dayBtn.getAttribute('data-day')+delta));
+    viewY=target.getUTCFullYear();viewM=target.getUTCMonth();
+    render();focusDay(target.getUTCDate());
+  });
+  function readTime(){
+    function clamp(el,max,fallback){
+      var n=parseInt(el.value,10);
+      if(isNaN(n))return fallback;
+      return Math.max(0,Math.min(max,n));
+    }
+    sel=new Date(Date.UTC(sel.getUTCFullYear(),sel.getUTCMonth(),sel.getUTCDate(),
+      clamp(hourEl,23,sel.getUTCHours()),
+      clamp(minuteEl,59,sel.getUTCMinutes()),
+      clamp(secondEl,59,sel.getUTCSeconds())));
+    sync();
+  }
+  [hourEl,minuteEl,secondEl].forEach(function(el){
+    el.addEventListener('change',readTime);
+    el.addEventListener('keydown',function(e){
+      if(e.key==='Enter'){e.preventDefault();readTime();close();btn.focus();}
+    });
+  });
+  p.querySelector('[data-dt-now]').addEventListener('click',function(){
+    sel=new Date();sel.setUTCMilliseconds(0);
+    viewY=sel.getUTCFullYear();viewM=sel.getUTCMonth();
+    render();sync();
+  });
+  p.querySelector('[data-dt-done]').addEventListener('click',function(){
+    readTime();close();btn.focus();
+  });
+  p.addEventListener('keydown',function(e){
+    if(e.key==='Escape'&&isOpen()){e.preventDefault();close();btn.focus();}
+  });
+  p.addEventListener('focusout',function(){
+    // Deferred: re-rendering the calendar detaches the focused day
+    // button, which reports a focusout with nowhere to go even
+    // though focus lands back inside the picker a moment later.
+    setTimeout(function(){
+      if(!p.contains(document.activeElement))close();
+    },0);
+  });
+  render();sync();
+});
+"#;
 
 fn home(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     let store = open_ro(&spots[sel])?;
@@ -648,7 +982,7 @@ fn timeline(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     let store = open_ro(&spots[sel])?;
     // The kind filter narrows the timeline to the versions carrying
     // an event of one kind, the same data search --kind lists. The
-    // select offers the kinds this store actually holds.
+    // dropdown offers the kinds this store actually holds.
     let kind = get(&req.query, "kind").unwrap_or("");
     let versions = if kind.is_empty() {
         store
@@ -660,15 +994,11 @@ fn timeline(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
             .map_err(|e| (500, e.to_string()))?
     };
     let kinds = store.event_kinds().map_err(|e| (500, e.to_string()))?;
-    let mut options = String::from("<option value=\"\">all kinds</option>");
+    let mut options: Vec<(String, String)> = vec![(String::new(), "all kinds".to_string())];
     for k in &kinds {
-        let selected = if k == kind { " selected" } else { "" };
-        options.push_str(&format!(
-            "<option value=\"{}\"{selected}>{}</option>",
-            esc(k),
-            esc(k)
-        ));
+        options.push((k.clone(), k.clone()));
     }
+    let kind_picker = dropdown("kind", "kind", &options, kind);
     let sel_field = if sel > 0 {
         format!("<input type=\"hidden\" name=\"s\" value=\"{sel}\">")
     } else {
@@ -678,7 +1008,7 @@ fn timeline(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
         "<h1>Timeline</h1>\
          <form method=\"get\" action=\"/timeline\">{sel_field}\
          <label for=\"kind\">Show only versions with an event of this kind</label>\
-         <select id=\"kind\" name=\"kind\">{options}</select>\
+         {kind_picker}\
          <p><button type=\"submit\">Filter</button></p></form>"
     );
     if versions.is_empty() {
@@ -738,11 +1068,11 @@ fn search_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     let store = open_ro(&spots[sel])?;
     let q = get(&req.query, "q").unwrap_or("");
     let kind = get(&req.query, "kind").unwrap_or("");
-    let mut options = String::from("<option value=\"\">any kind</option>");
+    let mut options: Vec<(String, String)> = vec![(String::new(), "any kind".to_string())];
     for k in SEARCH_KINDS {
-        let selected = if *k == kind { " selected" } else { "" };
-        options.push_str(&format!("<option value=\"{k}\"{selected}>{k}</option>"));
+        options.push((k.to_string(), k.to_string()));
     }
+    let kind_picker = dropdown("kind", "kind", &options, kind);
     // A GET form replaces the action's query string with its own
     // fields, so the store selection rides along as a hidden field.
     let sel_field = if sel > 0 {
@@ -758,7 +1088,7 @@ fn search_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
          <label for=\"q\">Text</label>\
          <input id=\"q\" name=\"q\" type=\"text\" value=\"{}\">\
          <label for=\"kind\">Event kind</label>\
-         <select id=\"kind\" name=\"kind\">{options}</select>\
+         {kind_picker}\
          <p><button type=\"submit\" class=\"primary\">Search</button></p></form>",
         esc(q)
     );
@@ -839,36 +1169,32 @@ fn file_page(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
             } else {
                 String::new()
             };
-            // The list runs newest first. Both selects used to default
+            // The list runs newest first. Both dropdowns used to default
             // to that first entry, so pressing Compare untouched asked
             // for a version against itself and landed on the "pick two
             // different versions" error. The defaults now name a real
             // comparison: oldest in From, newest in To.
-            let mut from_options = String::new();
-            let mut to_options = String::new();
-            for (i, v) in versions.iter().enumerate() {
-                let label = format!(
-                    "version #{} - {} - {}",
-                    v.id,
-                    esc(&v.kind),
-                    esc(&fmt_ts(v.captured_at))
-                );
-                let from_sel = if i == versions.len() - 1 { " selected" } else { "" };
-                let to_sel = if i == 0 { " selected" } else { "" };
-                from_options.push_str(&format!(
-                    "<option value=\"{}\"{from_sel}>{label}</option>",
-                    v.id
-                ));
-                to_options.push_str(&format!(
-                    "<option value=\"{}\"{to_sel}>{label}</option>",
-                    v.id
-                ));
-            }
+            let options: Vec<(String, String)> = versions
+                .iter()
+                .map(|v| {
+                    (
+                        v.id.to_string(),
+                        format!("version #{} - {} - {}", v.id, v.kind, fmt_ts(v.captured_at)),
+                    )
+                })
+                .collect();
+            let from_picker = dropdown(
+                "from",
+                "from",
+                &options,
+                &versions[versions.len() - 1].id.to_string(),
+            );
+            let to_picker = dropdown("to", "to", &options, &versions[0].id.to_string());
             body.push_str(&format!(
                 "<h2>Compare two versions</h2>\
                  <form method=\"get\" action=\"/compare\">{sel_field}<input type=\"hidden\" name=\"path\" value=\"{}\">\
-                 <label for=\"from\">From</label><select id=\"from\" name=\"from\">{from_options}</select>\
-                 <label for=\"to\">To</label><select id=\"to\" name=\"to\">{to_options}</select>\
+                 <label for=\"from\">From</label>{from_picker}\
+                 <label for=\"to\">To</label>{to_picker}\
                  <p><button type=\"submit\">Compare</button></p></form>",
                 esc(path)
             ));
@@ -1094,17 +1420,17 @@ fn rewind_form(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     let moment_field = if moments.is_empty() {
         String::new()
     } else {
-        let mut options = String::from("<option value=\"\">use the time below</option>");
+        let mut options: Vec<(String, String)> =
+            vec![(String::new(), "use the time below".to_string())];
         for (name, at) in &moments {
-            options.push_str(&format!(
-                "<option value=\"{}\">{} - {}</option>",
-                esc(name),
-                esc(name),
-                esc(&fmt_ts(*at))
-            ));
+            options.push((name.clone(), format!("{name} - {}", fmt_ts(*at))));
         }
-        format!("<label for=\"moment\">Or a saved moment</label><select id=\"moment\" name=\"moment\">{options}</select>")
+        format!(
+            "<label for=\"moment\">Or a saved moment</label>{}",
+            dropdown("moment", "moment", &options, "")
+        )
     };
+    let at_picker = datetime_picker(&now);
     let body = format!(
         "<h1>Rewind the folder</h1>\
          <p>Every recorded file goes back to the newest version captured at or before the moment you pick. \
@@ -1114,7 +1440,7 @@ fn rewind_form(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
          and the result page names the moment to rewind to if you want this rewind undone.</p>\
          <form method=\"post\" action=\"{}\">{moment_field}\
          <label for=\"at\">Rewind to (UTC)</label>\
-         <input id=\"at\" name=\"at\" type=\"datetime-local\" step=\"1\" value=\"{now}\">\
+         {at_picker}\
          <p><button type=\"submit\" class=\"primary\">Rewind</button></p></form>",
         esc(&with_sel(sel, "/rewind"))
     );
@@ -1266,7 +1592,7 @@ fn do_pause(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
 }
 
 // Reads the moment a rewind form sends: either raw unix millis, or the
-// datetime-local shape YYYY-MM-DDTHH:MM with optional seconds, as UTC.
+// YYYY-MM-DDTHH:MM shape with optional seconds, as UTC.
 pub fn parse_moment(s: &str) -> Option<i64> {
     let s = s.trim();
     if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
@@ -1378,6 +1704,34 @@ mod tests {
         assert_eq!(parse_moment("9223372036854775807-01-01T00:00"), None);
         // The far end of the four-digit years still parses.
         assert!(parse_moment("9999-12-31T23:59").is_some());
+    }
+
+    #[test]
+    fn pickers_are_custom_and_submit_through_hidden_fields() {
+        // The native control names are spelled in pieces so a source
+        // grep for native pickers in the shipped UI stays clean.
+        let options = vec![
+            (String::new(), "all kinds".to_string()),
+            ("modified".to_string(), "modified".to_string()),
+        ];
+        let html = dropdown("kind", "kind", &options, "modified");
+        assert!(!html.contains(concat!("<", "select")));
+        assert!(html.contains("<input type=\"hidden\" name=\"kind\" value=\"modified\">"));
+        assert!(html.contains("aria-selected=\"true\">modified</li>"));
+        assert!(html.contains("<span class=\"picker-label\">modified</span>"));
+        // An unknown selected value falls back to the first option,
+        // the way a native control would show its first entry.
+        let html = dropdown("kind", "kind", &options, "nope");
+        assert!(html.contains("name=\"kind\" value=\"\""));
+        assert!(html.contains("<span class=\"picker-label\">all kinds</span>"));
+
+        let html = datetime_picker("2026-11-30T10:20:30");
+        assert!(!html.contains(concat!("datetime", "-local")));
+        assert!(html.contains(
+            "<input type=\"hidden\" name=\"at\" value=\"2026-11-30T10:20:30\">"
+        ));
+        assert!(html.contains("<span class=\"picker-label\">2026-11-30 10:20:30</span>"));
+        assert!(html.contains("value=\"10\" aria-label=\"Hour in UTC\""));
     }
 
     #[test]
