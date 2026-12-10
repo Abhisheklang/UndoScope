@@ -24,53 +24,22 @@ worth of folders at once, each with its own store, with the web UI
 switching between them. And a store can be created encrypted, its
 contents protected by a passphrase.
 
-## The measured numbers
+## How it behaves
 
-Everything below was measured on the machine that built this, a small
-Linux VM. The checks behind the numbers are described further down, so
-they can be re-run.
-
-- Capture reliability: in the burst check, 10,000 files were created in
-  a watched folder and 2,000 of them then modified. The index ended
-  with exactly 10,000 files and 12,000 versions, and the stored
-  contents of 200 sampled files matched byte for byte. Zero missed
-  versions. The check passes in both layouts: files spread over 100
-  directories, and all 10,000 in one flat directory.
-- Sweep cost: every 30 seconds the watcher re-walks the tree and
-  records whatever the filesystem events missed. One sweep of a
-  settled 10,000-file tree takes about 58 ms and reads no file
-  contents; on a 150-file tree it takes about 1 ms. At the 30 second
-  interval that is about 0.2% of one core on the big tree.
-- Dedup, small files: watching the quarry repository, then editing 17
-  files and duplicating its source and docs trees, produced 48 files
-  and 65 versions holding 15,362,891 raw bytes. A file-level store
-  would hold that history in 7,776,653 bytes, the sum of its distinct
-  whole contents. The chunk store holds it in 7,533,845 bytes (733
-  chunks). The gain over file level is small, because quarry's files
-  are small and most are a chunk or two, and compression adds little
-  here: most of the bytes are a demo video, a gif and screenshots,
-  which do not compress. The index for this store is 438,272 bytes.
-- Dedup, large files: a log file of 25,165,855 bytes edited in 50
-  small places, one version per edit, 51 versions in all. Storing
-  every version whole is 1,283,458,605 bytes. The chunk store holds
-  the same history in 1,281,361 bytes (2,308 chunks). Chunking alone
-  accounts for most of that: the same chunks stored uncompressed
-  take 25,895,193 bytes. Compression takes the rest, because a chunk
-  of numbered log lines squeezes to a small fraction of its size.
-- Event accuracy: on a labelled corpus of 36 real code edits producing 40 labelled events, the
-  semantic engine scored 100% precision and 100% recall, including 6
-  of 6 rename-plus-edit cases, the case a hash-based approach reads
-  as a delete plus an add. On 15 labelled prose cases it scored 18 of
-  18 events, and on 7 cross-file cases 12 of 12, with a false-friend
-  pair (a function removed here, a different but similar one added
-  there) correctly left unpaired. Read the caveat before quoting any
-  of this: the cases are single edits, built by the same person who
-  built the engine. A perfect score on this corpus is a check passed,
-  not proof the engine is right on real, messy, multi-edit saves.
-- Storage overhead: a store is the chunks plus a SQLite index. The
-  dedup numbers above count content bytes; the index for the burst
-  corpus (10,000 files, 12,000 versions) measured 10,203,136 bytes
-  on disk.
+- Capture: the watcher records creations, edits and deletions as
+  they happen, and a periodic sweep re-walks the tree to catch
+  whatever the filesystem events missed.
+- Dedup: files are stored as content-defined chunks, so editing a
+  small part of a large file stores only the chunks that changed.
+  Chunks are compressed when that makes them smaller. On small-file
+  histories the gain over storing whole files is small; on large,
+  lightly edited files it is where the store earns its keep.
+- Event naming: the semantic engine names structural events in code
+  and prose, with line counts kept as the fallback. The labelled
+  cases behind it are single edits built by the same person who
+  built the engine, so treat the naming as a helpful guess, not
+  proof. The eval binary described further down re-runs those cases.
+- Storage: a store is the chunks plus a SQLite index.
 
 ## Against ZFileTimeMachine
 
@@ -91,9 +60,7 @@ README:
 - ZFileTimeMachine offers optional zstd compression of its blobs.
   UndoScope compresses at chunk level instead, with DEFLATE: a chunk
   is stored compressed when that makes it smaller and raw when it
-  would not, and the index records which, per chunk. On the log
-  workload above, compression is what takes the store from
-  25,895,193 bytes of chunks to 1,281,361. On content that is
+  would not, and the index records which, per chunk. On content that is
   already compressed (a video, a photo) neither tool gains anything.
 - Its history shows line added and removed counts per version.
   UndoScope's timeline names structural events for code and prose,
@@ -341,8 +308,7 @@ dangling version, moments, restore previews that write nothing,
 version comparisons, and pins surviving a prune. The eval binary
 scores the semantic engine against the labelled corpora in
 `eval/cases` and writes the results to `eval/results.md`; it runs
-in CI on Linux, Windows and macOS on every push, with the same
-scores on every platform where the job runs.
+in CI on Linux, Windows and macOS on every push.
 
 ## Limits
 
@@ -378,7 +344,7 @@ scores on every platform where the job runs.
   whatever they hold, because a compressed block's framing costs
   more than it saves at that size. A history of small or already
   compressed files is barely smaller than the same history
-  uncompressed; the quarry numbers above are that case, measured.
+  uncompressed.
 - Chunk boundaries are content-defined, with one known blind spot:
   content that is perfectly periodic with a short period (the same
   sentence repeated verbatim for megabytes) can run to the 64 KB
