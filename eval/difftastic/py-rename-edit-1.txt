@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/py-rename-edit-1/after.py --- 1/2 --- Python
+eval/cases/py-rename-edit-1/after.py --- 1/2 --- Python
  47            )
  48            self.loop = asyncio.get_running_loop()
  49            self.dropped = 0
@@ -17,7 +17,7 @@
     61         except asyncio.QueueEmpty:
     62             pass
 
-/home/hatch/workspace/undoscope/app/eval/cases/py-rename-edit-1/after.py --- 2/2 --- Python
+eval/cases/py-rename-edit-1/after.py --- 2/2 --- Python
  71                running = asyncio.get_running_loop()
  72            except RuntimeError:
  73                running = None

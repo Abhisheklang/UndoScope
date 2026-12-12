@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/py-change-import/after.py --- Python
+eval/cases/py-change-import/after.py --- Python
  10    import hashlib
  11    import json
  12    import logging

@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/py-remove-type/after.py --- Python
+eval/cases/py-remove-type/after.py --- Python
  3    from fastapi import Request
  4    from fastapi.responses import JSONResponse
  5    

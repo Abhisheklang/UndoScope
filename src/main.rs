@@ -39,7 +39,8 @@ creates passphrase-protected stores: chunk contents are encrypted at
 rest, the index is not. The passphrase is read from the
 UNDOSCOPE_PASSPHRASE environment variable when it is set, and
 prompted for otherwise; opening an encrypted store asks the same
-way. rewind takes a unix time in milliseconds, a UTC time like
+way. On Linux and macOS the prompt does not echo the typed
+passphrase. rewind takes a unix time in milliseconds, a UTC time like
 2026-11-30T14:25, or the name of a moment: moment <name> labels the
 current time, moments lists the labels, and rewind --at <name>
 goes back to one. restore --dry-run shows what a restore would
@@ -186,9 +187,10 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
     // Negative values for these are never what was meant: a negative
     // age puts the prune cutoff in the future and removes nearly
     // every removable version, and a negative limit means "no limit"
-    // to SQLite, not a small limit.
-    if args.limit < 0 {
-        return Err("--limit needs a number, 0 or more".to_string());
+    // to SQLite, not a small limit. A limit of 0 is rejected too:
+    // it printed "no versions recorded" for a store full of versions.
+    if args.limit < 1 {
+        return Err("--limit needs a number, 1 or more".to_string());
     }
     if args.older_than_days.is_some_and(|d| d < 0) {
         return Err("--older-than-days needs a number of days, 0 or more".to_string());
@@ -201,8 +203,9 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
 
 // The passphrase for an encrypted store comes from the environment
 // when it is set there (scripts, services), and from a prompt
-// otherwise. The prompt reads a plain line; where echo matters, the
-// environment variable is the quiet route.
+// otherwise. On a Linux or macOS terminal the prompt turns echo
+// off while the passphrase is typed, so it does not stay on the
+// screen; a piped stdin is read as a plain line, as before.
 fn passphrase() -> io::Result<String> {
     if let Ok(p) = env::var("UNDOSCOPE_PASSPHRASE") {
         return Ok(p);
@@ -210,8 +213,104 @@ fn passphrase() -> io::Result<String> {
     eprint!("passphrase for the encrypted store: ");
     io::stderr().flush()?;
     let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+    let echo_off = echo::disable();
+    let read = io::stdin().read_line(&mut line);
+    if echo_off {
+        echo::restore();
+        // The Enter that ended the line was not echoed either.
+        eprintln!();
+    }
+    read?;
     Ok(line.trim_end_matches(['\n', '\r']).to_string())
+}
+
+// Turning terminal echo off without a new dependency: tcgetattr and
+// tcsetattr from the system C library, which every Rust binary
+// already links on Linux and macOS. The termios struct is treated
+// as an opaque buffer; only the c_lflag field is touched, to clear
+// its ECHO bit. Its offset and width differ by platform (four
+// 32-bit flags on Linux, four 64-bit flags on macOS), and ECHO is
+// 0x8 on both. Any failure leaves echo as it was and the prompt
+// still works, just visibly. On other platforms, and when stdin is
+// not a terminal, this is a no-op.
+mod echo {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod imp {
+        use std::io::IsTerminal;
+        use std::sync::Mutex;
+
+        // The saved terminal settings, restored after the prompt.
+        // A 256-byte buffer holds either platform's termios (about
+        // 60 bytes on Linux, about 72 on macOS) with room to spare.
+        static SAVED: Mutex<Option<[u64; 32]>> = Mutex::new(None);
+
+        extern "C" {
+            fn tcgetattr(fd: i32, termios: *mut u64) -> i32;
+            fn tcsetattr(fd: i32, action: i32, termios: *const u64) -> i32;
+        }
+
+        const STDIN: i32 = 0;
+        const TCSANOW: i32 = 0;
+        const ECHO: u64 = 0x8;
+        #[cfg(target_os = "linux")]
+        const LFLAG_OFFSET: usize = 12; // after c_iflag, c_oflag, c_cflag
+        #[cfg(target_os = "macos")]
+        const LFLAG_OFFSET: usize = 24; // the same four flags, 64-bit
+
+        fn clear_echo(buf: &mut [u64; 32]) {
+            let p = (buf.as_mut_ptr() as *mut u8).wrapping_add(LFLAG_OFFSET);
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let v = (p as *const u32).read_unaligned();
+                (p as *mut u32).write_unaligned(v & !(ECHO as u32));
+            }
+            #[cfg(target_os = "macos")]
+            unsafe {
+                let v = (p as *const u64).read_unaligned();
+                (p as *mut u64).write_unaligned(v & !ECHO);
+            }
+        }
+
+        pub fn disable() -> bool {
+            if !std::io::stdin().is_terminal() {
+                return false;
+            }
+            let mut buf = [0u64; 32];
+            if unsafe { tcgetattr(STDIN, buf.as_mut_ptr()) } != 0 {
+                return false;
+            }
+            let mut saved = match SAVED.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            *saved = Some(buf);
+            clear_echo(&mut buf);
+            if unsafe { tcsetattr(STDIN, TCSANOW, buf.as_ptr()) } != 0 {
+                *saved = None;
+                return false;
+            }
+            true
+        }
+
+        pub fn restore() {
+            if let Ok(mut saved) = SAVED.lock() {
+                if let Some(buf) = saved.take() {
+                    unsafe { tcsetattr(STDIN, TCSANOW, buf.as_ptr()) };
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub use imp::{disable, restore};
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn disable() -> bool {
+        false
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn restore() {}
 }
 
 // Every command opens its store through here, so the encryption
@@ -762,6 +861,19 @@ fn cmd_stats(args: Args) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    // Rust ignores SIGPIPE, so `undoscope timeline | head` used to
+    // die with a "failed printing to stdout: Broken pipe" panic
+    // once head closed the pipe. Restoring the default handler
+    // makes the process end quietly, like other Unix tools.
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        const SIGPIPE: i32 = 13;
+        const SIG_DFL: usize = 0;
+        signal(SIGPIPE, SIG_DFL);
+    }
     let argv: Vec<String> = env::args().skip(1).collect();
     let (cmd, rest) = match argv.split_first() {
         Some((c, r)) => (c.as_str(), r),
@@ -809,5 +921,31 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+
+    fn args(rest: &[&str]) -> Result<super::Args, String> {
+        parse_args(&rest.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn limit_must_be_at_least_one() {
+        assert!(args(&["--limit", "1"]).is_ok());
+        assert!(args(&["--limit", "10"]).is_ok());
+        // 0 used to print "no versions recorded" for a full store,
+        // and a negative limit means "no limit" to SQLite.
+        assert!(args(&["--limit", "0"]).is_err());
+        assert!(args(&["--limit", "-3"]).is_err());
+        assert!(args(&["--limit", "nope"]).is_err());
+    }
+
+    #[test]
+    fn unknown_options_are_rejected_not_taken_as_paths() {
+        assert!(args(&["--bogus"]).is_err());
+        assert!(args(&["notes.md"]).is_ok());
     }
 }

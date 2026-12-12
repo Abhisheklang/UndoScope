@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-fn/after.ts --- 1/4 --- TypeScript
+eval/cases/ts-rename-fn/after.ts --- 1/4 --- TypeScript
  22    // its own directory base; a slash-less path whose last segment carries
  23    // no file extension is a directory served without its slash, so the
  24    // slash goes back on; a file path stays as-is and URL resolution drops
@@ -10,7 +10,7 @@
     29     if (u.pathname.endsWith("/")) return u.toString();
     30     const last = u.pathname.slice(u.pathname.lastIndexOf("/") + 1);
 
-/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-fn/after.ts --- 2/4 --- TypeScript
+eval/cases/ts-rename-fn/after.ts --- 2/4 --- TypeScript
 333    
 334      const seen = new Set<string>([seed]);
 335      // The raw (pre-normalisation) form of each queued URL, kept because
@@ -22,7 +22,7 @@
    340   // Final (post-redirect) URLs already stored in this crawl: two queued
    341   // URLs can redirect to the same page, and only the first may count.
 
-/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-fn/after.ts --- 3/4 --- TypeScript
+eval/cases/ts-rename-fn/after.ts --- 3/4 --- TypeScript
 405            const type = res.headers.get("content-type") ?? "";
 406            if (!type.includes("text/html")) return null;
 407            const body = await readBodyCapped(res, MAX_PAGE_BYTES);
@@ -34,7 +34,7 @@
    412     }
    413 
 
-/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-fn/after.ts --- 4/4 --- TypeScript
+eval/cases/ts-rename-fn/after.ts --- 4/4 --- TypeScript
 434        }
 435        if (html === null) return;
 436    

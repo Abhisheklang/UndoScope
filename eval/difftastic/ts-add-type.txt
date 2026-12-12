@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/ts-add-type/after.ts --- TypeScript
+eval/cases/ts-add-type/after.ts --- TypeScript
  10      headings: string;
  11      text: string;
  12    }

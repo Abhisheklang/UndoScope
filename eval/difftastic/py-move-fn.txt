@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/py-move-fn/after.py --- 1/2 --- Python
+eval/cases/py-move-fn/after.py --- 1/2 --- Python
  18    logger = logging.getLogger(__name__)
  19    settings = get_settings()
  20    
@@ -14,7 +14,7 @@
     23 class Subscription:
     24     """A bounded queue that receives messages for one room channel.
 
-/home/hatch/workspace/undoscope/app/eval/cases/py-move-fn/after.py --- 2/2 --- Python
+eval/cases/py-move-fn/after.py --- 2/2 --- Python
 270    
 271    bus: EventBus = create_bus()
    260 def display_id(key: str) -> str:

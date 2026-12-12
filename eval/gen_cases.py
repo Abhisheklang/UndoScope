@@ -8,6 +8,13 @@ ships, the after side is the file with one real edit applied.
 
 Run: python3 eval/gen_cases.py
 Output: eval/cases/<name>/before.<ext>, after.<ext>, truth.json
+
+The source files come from sibling checkouts by default
+(../quarry and ../pointgoblin next to this repo). Point the
+UNDOSCOPE_EVAL_QUARRY and UNDOSCOPE_EVAL_POINTGOBLIN environment
+variables at those checkouts if they live somewhere else. The
+generated cases are committed, so this script only needs to run
+when the corpus itself changes.
 """
 
 import json
@@ -17,11 +24,16 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CASES_DIR = os.path.join(ROOT, "eval", "cases")
-QUARRY = "/home/hatch/workspace/quarry/src/crawler.ts"
-TEXT_TS = "/home/hatch/workspace/quarry/src/text.ts"
-QUARRY_README = "/home/hatch/workspace/quarry/README.md"
-EVENTS = "/home/hatch/workspace/pointgoblin/backend/app/events.py"
-ERRORS = "/home/hatch/workspace/pointgoblin/backend/app/errors.py"
+QUARRY_DIR = os.environ.get(
+    "UNDOSCOPE_EVAL_QUARRY", os.path.join(os.path.dirname(ROOT), "quarry"))
+POINTGOBLIN_DIR = os.environ.get(
+    "UNDOSCOPE_EVAL_POINTGOBLIN",
+    os.path.join(os.path.dirname(ROOT), "pointgoblin"))
+QUARRY = os.path.join(QUARRY_DIR, "src", "crawler.ts")
+TEXT_TS = os.path.join(QUARRY_DIR, "src", "text.ts")
+QUARRY_README = os.path.join(QUARRY_DIR, "README.md")
+EVENTS = os.path.join(POINTGOBLIN_DIR, "backend", "app", "events.py")
+ERRORS = os.path.join(POINTGOBLIN_DIR, "backend", "app", "errors.py")
 TIMEFMT = os.path.join(ROOT, "src", "timefmt.rs")
 DIFF = os.path.join(ROOT, "src", "diff.rs")
 STORE = os.path.join(ROOT, "src", "store.rs")

@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/py-add-type/after.py --- Python
+eval/cases/py-add-type/after.py --- Python
  76            else:
  77                self.loop.call_soon_threadsafe(self._put_bounded, message)
     80 class PresenceEntry:

@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/rs-change-import/after.rs --- Rust
+eval/cases/rs-change-import/after.rs --- Rust
  1    use similar::{ChangeTag, TextDiff};
     1 use similar::{Algorithm, ChangeTag, TextDiff};
     3 pub enum DiffLine {

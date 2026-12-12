@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/rs-add-type/after.rs --- Rust
+eval/cases/rs-add-type/after.rs --- Rust
 57    // is not plausible text, so binary versions just show no counts at all
 58    // instead of garbage numbers.
 59    const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;

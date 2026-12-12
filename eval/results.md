@@ -6,8 +6,8 @@ Corpus: 58 cases in three parts, scored separately: 36 code cases (the v0.5 corp
 
 - Events reported: 40
 - Correct: 40
-- Precision: 100.0% (40/40 reported events matched the labelled truth)
-- Recall: 100.0% (40/40 labelled changes found)
+- Reported events that matched the labelled truth: 40 of 40
+- Labelled changes found: 40 of 40
 - Missed labelled changes: 0
 - Extra events reported: 0
 
@@ -24,17 +24,17 @@ A rename in the same save as a body edit must still read as a rename, not a dele
 
 ### Per kind
 
-| kind | expected | reported | correct | precision | recall | missed |
-| --- | --- | --- | --- | --- | --- | --- |
-| block-moved | 3 | 3 | 3 | 100.0% | 100.0% | 0 |
-| body-changed | 3 | 3 | 3 | 100.0% | 100.0% | 0 |
-| function-added | 6 | 6 | 6 | 100.0% | 100.0% | 0 |
-| function-removed | 4 | 4 | 4 | 100.0% | 100.0% | 0 |
-| function-renamed | 9 | 9 | 9 | 100.0% | 100.0% | 0 |
-| import-changed | 6 | 6 | 6 | 100.0% | 100.0% | 0 |
-| signature-changed | 3 | 3 | 3 | 100.0% | 100.0% | 0 |
-| type-added | 3 | 3 | 3 | 100.0% | 100.0% | 0 |
-| type-removed | 3 | 3 | 3 | 100.0% | 100.0% | 0 |
+| kind | expected | reported | correct | missed |
+| --- | --- | --- | --- | --- |
+| block-moved | 3 | 3 | 3 | 0 |
+| body-changed | 3 | 3 | 3 | 0 |
+| function-added | 6 | 6 | 6 | 0 |
+| function-removed | 4 | 4 | 4 | 0 |
+| function-renamed | 9 | 9 | 9 | 0 |
+| import-changed | 6 | 6 | 6 | 0 |
+| signature-changed | 3 | 3 | 3 | 0 |
+| type-added | 3 | 3 | 3 | 0 |
+| type-removed | 3 | 3 | 3 | 0 |
 
 ### Per case
 
@@ -81,23 +81,23 @@ A rename in the same save as a body edit must still read as a rename, not a dele
 
 - Events reported: 18
 - Correct: 18
-- Precision: 100.0% (18/18 reported events matched the labelled truth)
-- Recall: 100.0% (18/18 labelled changes found)
+- Reported events that matched the labelled truth: 18 of 18
+- Labelled changes found: 18 of 18
 - Missed labelled changes: 0
 - Extra events reported: 0
 
 ### Per kind
 
-| kind | expected | reported | correct | precision | recall | missed |
-| --- | --- | --- | --- | --- | --- | --- |
-| heading-added | 1 | 1 | 1 | 100.0% | 100.0% | 0 |
-| heading-removed | 1 | 1 | 1 | 100.0% | 100.0% | 0 |
-| heading-renamed | 2 | 2 | 2 | 100.0% | 100.0% | 0 |
-| paragraph-added | 4 | 4 | 4 | 100.0% | 100.0% | 0 |
-| paragraph-edited | 3 | 3 | 3 | 100.0% | 100.0% | 0 |
-| paragraph-moved | 2 | 2 | 2 | 100.0% | 100.0% | 0 |
-| paragraph-removed | 4 | 4 | 4 | 100.0% | 100.0% | 0 |
-| section-moved | 1 | 1 | 1 | 100.0% | 100.0% | 0 |
+| kind | expected | reported | correct | missed |
+| --- | --- | --- | --- | --- |
+| heading-added | 1 | 1 | 1 | 0 |
+| heading-removed | 1 | 1 | 1 | 0 |
+| heading-renamed | 2 | 2 | 2 | 0 |
+| paragraph-added | 4 | 4 | 4 | 0 |
+| paragraph-edited | 3 | 3 | 3 | 0 |
+| paragraph-moved | 2 | 2 | 2 | 0 |
+| paragraph-removed | 4 | 4 | 4 | 0 |
+| section-moved | 1 | 1 | 1 | 0 |
 
 ### Per case
 
@@ -123,8 +123,8 @@ A rename in the same save as a body edit must still read as a rename, not a dele
 
 - Events reported: 12
 - Correct: 12
-- Precision: 100.0% (12/12 reported events matched the labelled truth)
-- Recall: 100.0% (12/12 labelled changes found)
+- Reported events that matched the labelled truth: 12 of 12
+- Labelled changes found: 12 of 12
 - Missed labelled changes: 0
 - Extra events reported: 0
 
@@ -132,9 +132,9 @@ Only block-moved-across-files events are scored here: two per move, one on each 
 
 ### Per kind
 
-| kind | expected | reported | correct | precision | recall | missed |
-| --- | --- | --- | --- | --- | --- | --- |
-| block-moved-across-files | 12 | 12 | 12 | 100.0% | 100.0% | 0 |
+| kind | expected | reported | correct | missed |
+| --- | --- | --- | --- | --- |
+| block-moved-across-files | 12 | 12 | 12 | 0 |
 
 ### Per case
 

@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/rs-remove-type/after.rs --- Rust
+eval/cases/rs-remove-type/after.rs --- Rust
   7    // A store is a directory holding two things: blobs/ with one file per unique
   8    // piece of content (named by its BLAKE3 hash), and index.db, a SQLite file
   9    // that remembers which file had which content when.

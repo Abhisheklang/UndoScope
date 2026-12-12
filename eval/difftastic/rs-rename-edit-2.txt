@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/rs-rename-edit-2/after.rs --- 1/3 --- Rust
+eval/cases/rs-rename-edit-2/after.rs --- 1/3 --- Rust
  9    
 10    // A flat line-by-line rendering for the web UI: context, additions and
 11    // removals in file order, with a little context kept around each change
@@ -10,7 +10,7 @@
    16         return None;
    17     }
 
-/home/hatch/workspace/undoscope/app/eval/cases/rs-rename-edit-2/after.rs --- 2/3 --- Rust
+eval/cases/rs-rename-edit-2/after.rs --- 2/3 --- Rust
 57    // is not plausible text, so binary versions just show no counts at all
 58    // instead of garbage numbers.
 59    const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -54,7 +54,7 @@
    80 #[cfg(test)]
    81 mod tests {
 
-/home/hatch/workspace/undoscope/app/eval/cases/rs-rename-edit-2/after.rs --- 3/3 --- Rust
+eval/cases/rs-rename-edit-2/after.rs --- 3/3 --- Rust
 82        use super::*;
 83    
 84        #[test]

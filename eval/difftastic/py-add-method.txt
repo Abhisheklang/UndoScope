@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/py-add-method/after.py --- Python
+eval/cases/py-add-method/after.py --- Python
  75                self._put_bounded(message)
  76            else:
  77                self.loop.call_soon_threadsafe(self._put_bounded, message)

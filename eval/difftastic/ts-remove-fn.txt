@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/ts-remove-fn/after.ts --- TypeScript
+eval/cases/ts-remove-fn/after.ts --- TypeScript
  88      }
  89      return out;
  90    }

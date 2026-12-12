@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/py-rename-fn/after.py --- 1/3 --- Python
+eval/cases/py-rename-fn/after.py --- 1/3 --- Python
  18    logger = logging.getLogger(__name__)
  19    settings = get_settings()
  20    
@@ -10,7 +10,7 @@
     25     The internal key is a user ID or guest subject and must never reach
     26     clients; a truncated hash is stable for list rendering but reveals
 
-/home/hatch/workspace/undoscope/app/eval/cases/py-rename-fn/after.py --- 2/3 --- Python
+eval/cases/py-rename-fn/after.py --- 2/3 --- Python
 134            room = self._presence.get(room_code, {})
 135            for key in [k for k, item in room.items() if item["expires_at"] <= now]:
 136                room.pop(key, None)
@@ -22,7 +22,7 @@
    141 
    142 
 
-/home/hatch/workspace/undoscope/app/eval/cases/py-rename-fn/after.py --- 3/3 --- Python
+eval/cases/py-rename-fn/after.py --- 3/3 --- Python
 244                except (json.JSONDecodeError, KeyError, TypeError):
 245                    logger.warning("Skipping a malformed presence value at %s", redis_key)
 246                    continue

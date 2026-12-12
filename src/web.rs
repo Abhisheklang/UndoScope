@@ -580,7 +580,9 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline
 .dt-field input{width:56px;text-align:center}
 .dt-actions{display:flex;justify-content:space-between;margin-top:12px}
 @media (max-width:560px){.picker{display:block}.picker-btn{width:100%}
-  .dt-panel{width:min(292px,calc(100vw - 48px))}}
+  .dt-panel{width:min(292px,calc(100vw - 48px))}
+  main{padding:16px}th,td{padding:6px 4px}table{font-size:13px}
+  td.num,th.num{white-space:nowrap}}
 pre{border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;
   font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--surface)}
 pre.diff{background:var(--bg);padding:8px 0}
@@ -969,9 +971,9 @@ fn home(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
          Leave a field empty to switch that rule off.</p>\
          <form method=\"post\" action=\"{}\">\
          <label for=\"days\">Remove versions older than (days)</label>\
-         <input id=\"days\" name=\"days\" type=\"number\" min=\"0\" step=\"1\">\
+         <input id=\"days\" name=\"days\" type=\"text\" inputmode=\"numeric\">\
          <label for=\"maxmb\">Keep the store under (MB)</label>\
-         <input id=\"maxmb\" name=\"maxmb\" type=\"number\" min=\"0\" step=\"1\">\
+         <input id=\"maxmb\" name=\"maxmb\" type=\"text\" inputmode=\"numeric\">\
          <p><button type=\"submit\" class=\"danger\">Prune</button></p></form>",
         esc(&with_sel(sel, "/prune"))
     ));
@@ -1514,17 +1516,30 @@ fn do_rewind(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
 
 fn do_prune(req: &Request, spots: &[StoreSpot], sel: usize) -> Reply {
     let mut store = open_rw(&spots[sel])?;
-    let days: Option<i64> = get(&req.form, "days")
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|s| s.parse().ok());
-    let max_mb: Option<i64> = get(&req.form, "maxmb")
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|s| s.parse().ok());
+    // The fields are plain text with a numeric keyboard hint, not
+    // native number inputs, so a value that is not a whole number
+    // is named here instead of being silently treated as empty.
+    let parse_field = |name: &str| -> Result<Option<i64>, Reply> {
+        match get(&req.form, name).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            None => Ok(None),
+            Some(s) => s.parse::<i64>().map(Some).map_err(|_| {
+                bad("retention rules need whole numbers: days, or MB")
+            }),
+        }
+    };
+    let days = match parse_field("days") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    let max_mb = match parse_field("maxmb") {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
     if days.is_none() && max_mb.is_none() {
         return bad("set at least one retention rule: an age in days, or a size cap in MB");
     }
     // A negative age puts the cutoff in the future and would prune
-    // nearly everything; the form's min=0 does not stop a crafted post.
+    // nearly everything, so the check lives here, not in the form.
     if days.is_some_and(|d| d < 0) || max_mb.is_some_and(|m| m < 0) {
         return bad("retention rules cannot be negative");
     }

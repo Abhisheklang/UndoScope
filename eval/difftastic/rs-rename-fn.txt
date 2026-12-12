@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/rs-rename-fn/after.rs --- 1/2 --- Rust
+eval/cases/rs-rename-fn/after.rs --- 1/2 --- Rust
  1    // Timestamps are stored as unix millis. This renders them as UTC text
  2    // without pulling in a date library for one format string.
  3    
@@ -9,7 +9,7 @@
     7     let tod = secs.rem_euclid(86_400);
     8     let (year, month, day) = civil_from_days(days);
 
-/home/hatch/workspace/undoscope/app/eval/cases/rs-rename-fn/after.rs --- 2/2 --- Rust
+eval/cases/rs-rename-fn/after.rs --- 2/2 --- Rust
 49        use super::*;
 50    
 51        #[test]

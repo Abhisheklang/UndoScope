@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/ts-move-fn/after.ts --- 1/2 --- TypeScript
+eval/cases/ts-move-fn/after.ts --- 1/2 --- TypeScript
  37        return rawUrl;
  38      }
  39    }
@@ -25,7 +25,7 @@
     43 // a group names our own agent, that group's rules govern and the "*"
     44 // group is ignored; the "*" group applies only when no group matches our
 
-/home/hatch/workspace/undoscope/app/eval/cases/ts-move-fn/after.ts --- 2/2 --- TypeScript
+eval/cases/ts-move-fn/after.ts --- 2/2 --- TypeScript
  88      }
  89      return out;
  90    }

@@ -198,18 +198,17 @@ README:
 
 - From source with cargo: `cargo install --git
   https://github.com/Abhisheklang/UndoScope --bin undoscope`, or
-  clone the repo and `cargo build --release`. This is the route
-  that works today.
-- Release binaries: a workflow builds one binary per platform
-  (Linux x86_64, Windows x86_64, macOS arm64 and macOS x86_64) on
-  every version tag and attaches them to a GitHub release. No
-  release has been published yet: GitHub's macOS runners keep
-  cancelling queued jobs before a runner is ever assigned, and the
-  publish step waits for all four binaries. The Linux and Windows
-  binaries from those runs are on the workflow run pages as
-  artifacts. When a release is published, note the binaries are
-  unsigned: macOS wants a right-click and Open the first time, and
-  Windows may show its SmartScreen prompt.
+  clone the repo and `cargo build --release`. The source on the
+  main branch is version 2.1.0 in Cargo.toml, ahead of the v2.0.0
+  release binaries.
+- Release binaries: v2.0.0 is published on the
+  [releases page](https://github.com/Abhisheklang/UndoScope/releases)
+  with one binary per platform: Linux x86_64, Windows x86_64,
+  macOS arm64 and macOS x86_64. Download the one for your machine,
+  make it executable where your system asks for that, and run it
+  from a terminal. The binaries are unsigned: macOS wants a
+  right-click and Open the first time, and Windows may show its
+  SmartScreen prompt.
 - What is verified where: Linux is the development platform and is
   verified end to end by hand, and its CI job is green on the
   current code. Windows and macOS are checked by CI on real runners
@@ -231,10 +230,15 @@ cargo build --release
 undoscope watch ~/work/notes --store ~/work/.undoscope-store
 undoscope watch ~/work/notes --encrypt
 undoscope machine ~/work/machine.txt
+undoscope machine ~/work/machine.txt --port 7879
 undoscope serve --store ~/work/.undoscope-store
+undoscope serve --store ~/work/.undoscope-store --port 7879
 undoscope timeline shopping-list.txt --store ~/work/.undoscope-store
+undoscope timeline shopping-list.txt --limit 10 --store ~/work/.undoscope-store
 undoscope search greet --store ~/work/.undoscope-store
+undoscope search greet --limit 10 --store ~/work/.undoscope-store
 undoscope search --kind function-renamed --store ~/work/.undoscope-store
+undoscope show shopping-list.txt --version 4 --store ~/work/.undoscope-store
 undoscope restore shopping-list.txt --version 4 --store ~/work/.undoscope-store
 undoscope restore shopping-list.txt --version 4 --dry-run --store ~/work/.undoscope-store
 undoscope diff shopping-list.txt --from 2 --to 4 --store ~/work/.undoscope-store
@@ -243,6 +247,7 @@ undoscope moments --store ~/work/.undoscope-store
 undoscope rewind --at "before the big edit" --store ~/work/.undoscope-store
 undoscope rewind --at 2026-11-30T14:25 --store ~/work/.undoscope-store
 undoscope pin shopping-list.txt --store ~/work/.undoscope-store
+undoscope unpin shopping-list.txt --store ~/work/.undoscope-store
 undoscope prune --older-than-days 90 --max-mb 500 --store ~/work/.undoscope-store
 undoscope verify --store ~/work/.undoscope-store
 undoscope stats --store ~/work/.undoscope-store
@@ -251,8 +256,17 @@ undoscope stats --store ~/work/.undoscope-store
 If `--store` is omitted for `watch`, the store goes to
 `~/.undoscope/<hash of the folder path>`. For the other commands,
 pass `--store` or set `UNDOSCOPE_STORE`. Paths are relative to the
-watched folder unless absolute. Times are UTC. `serve` takes
-`--port` if 7878 is taken.
+watched folder unless absolute. Times are UTC. `serve` and
+`machine` take `--port` if 7878 is taken. `timeline` and `search`
+take `--limit` for how many results to print (30 by default).
+
+For an encrypted store, the passphrase comes from the
+`UNDOSCOPE_PASSPHRASE` environment variable when it is set, which
+is the route for scripts and services. When it is not set,
+UndoScope prompts for the passphrase in the terminal, and on
+Linux and macOS the typed passphrase is not echoed back to the
+screen. Opening an encrypted store asks the same way, whichever
+command opens it.
 
 ## How it stores things
 

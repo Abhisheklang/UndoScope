@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/py-body-change/after.py --- Python
+eval/cases/py-body-change/after.py --- Python
  25        The internal key is a user ID or guest subject and must never reach
  26        clients; a truncated hash is stable for list rendering but reveals
  27        nothing about the underlying identity.

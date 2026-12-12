@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/rs-body-change/after.rs --- Rust
+eval/cases/rs-body-change/after.rs --- Rust
 33    
 34    pub fn human_bytes(n: i64) -> String {
 35        let n = n.max(0) as f64;

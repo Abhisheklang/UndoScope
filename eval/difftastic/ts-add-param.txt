@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/ts-add-param/after.ts --- TypeScript
+eval/cases/ts-add-param/after.ts --- TypeScript
  22    // its own directory base; a slash-less path whose last segment carries
  23    // no file extension is a directory served without its slash, so the
  24    // slash goes back on; a file path stays as-is and URL resolution drops

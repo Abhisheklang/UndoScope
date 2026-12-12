@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/py-remove-fn/after.py --- Python
+eval/cases/py-remove-fn/after.py --- Python
  18    logger = logging.getLogger(__name__)
  19    settings = get_settings()
  20    

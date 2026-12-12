@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/rs-remove-fn/after.rs --- Rust
+eval/cases/rs-remove-fn/after.rs --- Rust
 17        )
 18    }
 19    

@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/rs-add-fn/after.rs --- Rust
+eval/cases/rs-add-fn/after.rs --- Rust
 43            format!("{:.2} GB", n / (1024.0 * 1024.0 * 1024.0))
 44        }
 45    }

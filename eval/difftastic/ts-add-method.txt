@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/ts-add-method/after.ts --- TypeScript
+eval/cases/ts-add-method/after.ts --- TypeScript
 253        // Longest matching pattern wins; on a tie the Allow rule wins.
 254        return longestAllow >= longestDisallow;
 255      }

@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/rs-add-method/after.rs --- Rust
+eval/cases/rs-add-method/after.rs --- Rust
 135        pub fn dir(&self) -> &Path {
 136            &self.dir
 137        }

@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/py-add-fn/after.py --- Python
+eval/cases/py-add-fn/after.py --- Python
  26        clients; a truncated hash is stable for list rendering but reveals
  27        nothing about the underlying identity.
  28        """

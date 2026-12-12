@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-2/after.ts --- 1/2 --- TypeScript
+eval/cases/ts-rename-edit-2/after.ts --- 1/2 --- TypeScript
  68    // URL pathname and search are serialised percent-encoded). Existing
  69    // percent escapes in the pattern are normalised to uppercase hex so a
  70    // pattern written as /caf%c3%a9/ and one written as /café/ both compare
@@ -21,7 +21,7 @@
     81     }
     82     if (ch.charCodeAt(0) > 0x7f) {
 
-/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-2/after.ts --- 2/2 --- TypeScript
+eval/cases/ts-rename-edit-2/after.ts --- 2/2 --- TypeScript
 239        const target = u.pathname + u.search;
 240        let longestDisallow = -1;
 241        let longestAllow = -1;

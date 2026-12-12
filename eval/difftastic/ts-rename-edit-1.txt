@@ -1,4 +1,4 @@
-/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-1/after.ts --- 1/4 --- TypeScript
+eval/cases/ts-rename-edit-1/after.ts --- 1/4 --- TypeScript
  37        return rawUrl;
  38      }
  39    }
@@ -20,7 +20,7 @@
     49         u.searchParams.delete(key);
     50       }
 
-/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-1/after.ts --- 2/4 --- TypeScript
+eval/cases/ts-rename-edit-1/after.ts --- 2/4 --- TypeScript
 325      opts: { delayMs?: number; concurrency?: number } = {},
 326    ): Promise<number> {
 327      const delayMs = opts.delayMs ?? 200;
@@ -32,7 +32,7 @@
    332   const robots = await Robots.load(origin);
    333 
 
-/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-1/after.ts --- 3/4 --- TypeScript
+eval/cases/ts-rename-edit-1/after.ts --- 3/4 --- TypeScript
 392                nextRaw = new URL(location, currentRaw).toString();
 393              } catch {
 394                return null;
@@ -46,7 +46,7 @@
    400           current = next;
    401           currentRaw = nextRaw;
 
-/home/hatch/workspace/undoscope/app/eval/cases/ts-rename-edit-1/after.ts --- 4/4 --- TypeScript
+eval/cases/ts-rename-edit-1/after.ts --- 4/4 --- TypeScript
 469          // Bound queue and seen growth to the budget: once maxPages distinct
 470          // URLs are known, no further links are enqueued, because the
 471          // attempts budget could never fetch them anyway.

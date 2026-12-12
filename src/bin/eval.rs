@@ -13,8 +13,10 @@
 //   addition they replace are the within-file engine's business.
 //
 // Usage: cargo run --release --bin eval
-// Needs difftastic at ~/workspace/tools/difft/difft for the comparison
-// section; without it that section records that it was skipped.
+// The difftastic comparison section needs a difft binary: set
+// UNDOSCOPE_DIFFT to its path, or have it on PATH, or at
+// ~/workspace/tools/difft/difft. Without one that section records
+// that it was skipped.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -263,13 +265,44 @@ fn run_cross_file(
     (reported, sides)
 }
 
+// Where difftastic lives, if it is installed at all: an explicit
+// UNDOSCOPE_DIFFT path first, then the usual install spots, then
+// PATH. None means the comparison section is skipped.
+fn difft_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("UNDOSCOPE_DIFFT") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(
+            PathBuf::from(home)
+                .join("workspace")
+                .join("tools")
+                .join("difft")
+                .join("difft"),
+        );
+    }
+    candidates.push(PathBuf::from("/usr/local/bin/difft"));
+    candidates.push(PathBuf::from("/usr/bin/difft"));
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join("difft"));
+        }
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
 fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cases_dir = root.join("eval").join("cases");
     let difftastic_dir = root.join("eval").join("difftastic");
     let _ = fs::create_dir_all(&difftastic_dir);
-    let difft = PathBuf::from("/home/hatch/workspace/tools/difft/difft");
-    let difft_available = difft.exists();
+    let difft = difft_path();
+    let difft_available = difft.is_some();
+    let difft = difft.unwrap_or_else(|| PathBuf::from("difft"));
 
     let mut names: Vec<String> = fs::read_dir(&cases_dir)
         .expect("eval/cases missing; run eval/gen_cases.py first")
@@ -316,10 +349,14 @@ fn main() {
         };
 
         let difftastic_lines = if category == "code" && difft_available {
+            // Relative paths from the repo root, so the saved output
+            // headers name the case files, not this machine's home
+            // directory.
             let out = Command::new(&difft)
+                .current_dir(&root)
                 .args(["--display", "inline", "--color", "never"])
-                .arg(dir.join(format!("before.{ext}")))
-                .arg(dir.join(format!("after.{ext}")))
+                .arg(format!("eval/cases/{name}/before.{ext}"))
+                .arg(format!("eval/cases/{name}/after.{ext}"))
                 .output();
             match out {
                 Ok(o) => {
@@ -372,14 +409,15 @@ fn main() {
         let total_reported: usize = cases.iter().map(|r| r.reported.len()).sum();
         let total_correct: usize = cases.iter().map(|r| r.correct).sum();
         md.push_str(&format!("## {title}\n\n"));
+        // Plain counts, in context: how many of the reported events
+        // matched the labelled truth, and how many of the labelled
+        // changes were found. No percentage headline.
         md.push_str(&format!(
-            "- Events reported: {}\n- Correct: {}\n- Precision: {:.1}% ({}/{} reported events matched the labelled truth)\n- Recall: {:.1}% ({}/{} labelled changes found)\n- Missed labelled changes: {}\n- Extra events reported: {}\n\n",
+            "- Events reported: {}\n- Correct: {}\n- Reported events that matched the labelled truth: {} of {}\n- Labelled changes found: {} of {}\n- Missed labelled changes: {}\n- Extra events reported: {}\n\n",
             total_reported,
             total_correct,
-            100.0 * total_correct as f64 / total_reported.max(1) as f64,
             total_correct,
             total_reported,
-            100.0 * total_correct as f64 / total_expected.max(1) as f64,
             total_correct,
             total_expected,
             total_expected - total_correct,
@@ -422,7 +460,7 @@ fn main() {
             );
         }
 
-        // Per-kind precision and recall within this corpus.
+        // Per-kind counts within this corpus.
         let mut kinds: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         let mut kind_correct: BTreeMap<String, usize> = BTreeMap::new();
         for r in &cases {
@@ -437,28 +475,16 @@ fn main() {
             }
         }
         md.push_str("### Per kind\n\n");
-        md.push_str("| kind | expected | reported | correct | precision | recall | missed |\n");
-        md.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+        md.push_str("| kind | expected | reported | correct | missed |\n");
+        md.push_str("| --- | --- | --- | --- | --- |\n");
         for (kind, (expected, reported)) in &kinds {
             let correct = kind_correct.get(kind).copied().unwrap_or(0);
-            let precision = if *reported > 0 {
-                100.0 * correct as f64 / *reported as f64
-            } else {
-                100.0
-            };
-            let recall = if *expected > 0 {
-                100.0 * correct as f64 / *expected as f64
-            } else {
-                100.0
-            };
             md.push_str(&format!(
-                "| {} | {} | {} | {} | {:.1}% | {:.1}% | {} |\n",
+                "| {} | {} | {} | {} | {} |\n",
                 kind,
                 expected,
                 reported,
                 correct,
-                precision,
-                recall,
                 expected - correct
             ));
         }
