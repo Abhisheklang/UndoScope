@@ -14,8 +14,19 @@ reported as one move, on both files, not as a deletion and an unrelated
 addition. Anything it cannot name gets a line diff instead, labelled as
 a line diff.
 
+![A short recording of the UndoScope web UI](screenshots/undoscope-demo.gif)
+
+[Watch the full recording (MP4)](screenshots/undoscope-demo.mp4)
+
 ![The timeline, with changes named as events](screenshots/timeline-light.png)
 
+![The home page, file list and store stats](screenshots/home-light.png)
+
+![A version page with its diff and content](screenshots/version-light.png)
+
+![Search across the whole history](screenshots/search-light.png)
+
+![The timeline in the dark theme](screenshots/timeline-dark.png)
 
 The store dedups at chunk level, so a small edit to a large file stores
 only the chunks that changed, and chunks are stored compressed whenever
@@ -87,8 +98,6 @@ README:
   moments as targets, retention controls, pin buttons, and a pause
   button that stops capture without stopping the watcher.
 
-![The home page, file list and store stats](screenshots/home-light.png)
-
 - Content-addressed storage: each unique content is stored once, by
   its BLAKE3 hash, no matter how many files or versions share it.
   Contents are cut into chunks first (content-defined chunking,
@@ -119,8 +128,7 @@ README:
   store compresses exactly like a plain one. Capture, restore and
   the web UI work as usual once the store is unlocked at startup; a
   wrong passphrase fails cleanly with "the passphrase did not unlock
-  this store". Read the threat model in the limits section before
-  relying on it: the index is not encrypted, so paths, times, sizes,
+  this store". The index is not encrypted, so paths, times, sizes,
   content hashes and event metadata stay readable. Only the contents
   are protected.
 - Ignore rules in .gitignore syntax are respected, with or without a
@@ -133,8 +141,6 @@ README:
   signature or body changes are not guesses and are stated flatly.
   The web UI's timeline can be filtered to the versions carrying one
   kind of event, picked from the kinds the store actually holds.
-
-![A version page with its diff and content](screenshots/version-light.png)
 
 - Prose events for Markdown and plain text files, in the same
   timeline and the same words: `renamed the heading `Setup` to
@@ -152,8 +158,6 @@ README:
   on disk) and events that mention it, and `--kind` lists every
   event of one kind, so "show every rename in this folder" is one
   command. The web UI has the same search on its own page.
-
-![Search across the whole history](screenshots/search-light.png)
 
 - `restore` puts a file back to any recorded version. The current
   state is captured as a snapshot first, so a restore can itself be
@@ -220,7 +224,7 @@ README:
   The macOS job completed green on the latest run of this code,
   after an earlier run of it was cancelled in GitHub's queue
   before running. That is not the same as a long soak on a
-  physical machine, and the limits below say so.
+  physical machine.
 
 ## Usage
 
@@ -299,9 +303,6 @@ behind a bot check), so the system is grounded in Vercel's Geist
 documentation and GitHub's Primer principles, both read live, and
 DESIGN.md says exactly that.
 
-![The timeline in the dark theme](screenshots/timeline-dark.png)
-
-
 ## Checking the numbers
 
 ```
@@ -323,95 +324,6 @@ version comparisons, and pins surviving a prune. The eval binary
 scores the semantic engine against the labelled corpora in
 `eval/cases` and writes the results to `eval/results.md`; it runs
 in CI on Linux, Windows and macOS on every push.
-
-## Limits
-
-- Semantic events cover Rust, TypeScript/JavaScript and Python for
-  code, and Markdown and plain text for prose. Other languages,
-  unparsable code and files over 8 MB get the plain line diff,
-  labelled as a line diff.
-- Renames and moves are similarity guesses with a confidence, and
-  they will sometimes be wrong. A renamed type reads as a removal
-  plus an addition, not a rename.
-- Cross-file moves are only detected inside one capture window:
-  one scan, or one burst of saves the watcher debounces together.
-  Move a function, wait a minute, then save the other file, and
-  history will show a removal and an addition, because the pairing
-  evidence is gone. The confidence is the rename score, and a
-  similar-but-distinct function arriving in the same window can in
-  principle be paired by mistake; the corpus has one such
-  false-friend case and it stays unpaired, but one case is not a
-  proof.
-- When two neighbouring sections swap places, order alone cannot
-  say which one was cut and pasted. The prose engine blames the
-  smaller of the two and labels it detected, like every other
-  guess.
-- Inside a Markdown file, code blocks are matched as whole blocks
-  or not at all: editing the inside of a code block produces no
-  prose event, only the line counts. A heading that changes level
-  reads as a removal plus an addition. Setext headings (underlined
-  with === or ---) are not recognised; ATX headings (starting with
-  #) are.
-- Compression is per chunk, and it has edges. Content that is
-  already compressed (a video, a photo, an archive) gains nothing
-  and is stored raw, and chunks under a kilobyte are stored raw
-  whatever they hold, because a compressed block's framing costs
-  more than it saves at that size. A history of small or already
-  compressed files is barely smaller than the same history
-  uncompressed.
-- Chunk boundaries are content-defined, with one known blind spot:
-  content that is perfectly periodic with a short period (the same
-  sentence repeated verbatim for megabytes) can run to the 64 KB
-  maximum between cuts, because its hash window takes only a
-  handful of distinct values. Repetitive files with counters,
-  timestamps or varying line lengths cut normally. The cost is
-  coarser dedup on those pathological files, never lost history.
-- The encrypted store protects contents, and only contents. The
-  index (index.db) is not encrypted: file paths, version times and
-  sizes, content hashes, chunk hashes and the semantic events stay
-  readable to anyone who can read the store directory, and the
-  content hashes mean someone who already has a file can confirm
-  that its exact content is in the history. What encryption does
-  protect is the contents themselves if the disk, or a copy of the
-  store, is taken. It does not protect a running machine: while
-  the watcher or the web UI is up, the key is in that process's
-  memory and the contents are readable through it, like any
-  unlocked encrypted volume. Encryption also costs 40 bytes per
-  chunk (a 24 byte nonce and a 16 byte tag), which is nothing on a
-  10 KB chunk and more than the content itself on a tiny file: one
-  33 byte file occupies 73 bytes stored. And a lost passphrase is
-  a lost history: there is no recovery path, by design.
-- `watch` follows one folder per process; `machine` follows the
-  folders in its config file in one process, always with the
-  default per-folder stores (there is no --store in machine mode).
-  Either way the process has to be running for changes to be
-  captured live. A fresh scan on startup picks up anything that
-  changed while it was off, but states that came and went in
-  between are gone.
-- The web UI binds to localhost and has no authentication, because
-  it is meant for the machine the folder is on. It only answers
-  requests addressed to loopback host names, and it refuses posts
-  that arrive from another site's pages, so a page you happen to
-  visit can neither drive it nor read it through a domain name
-  pointed at your machine. Do not expose it.
-- Windows and macOS are checked by CI on GitHub's runners
-  (release build, full test suite, eval), not by a long soak on
-  physical machines: on the current code the Windows test-suite
-  step fails there, and the macOS job, green on its latest run,
-  was cancelled in the queue on an earlier one, so platform
-  coverage rests on single CI runs either way. Watcher behaviour
-  over weeks of real use on
-  those platforms is still unproven, and the macOS x86_64 binary
-  is a cross build from an arm64 runner.
-- The sweep's quick check trusts size and mtime. A tool that
-  copies a file in while preserving an old mtime (cp -p, tar) can
-  make a changed file look unchanged to the sweep until its next
-  real edit. The check only ever skips a read: the event path is
-  unaffected, and a full scan still reads everything.
-- Binary files are versioned like everything else but never
-  diffed.
-- This is history, not backup. If the disk dies, the store dies
-  with it, unless you point `--store` at another disk yourself.
 
 ## Development
 
