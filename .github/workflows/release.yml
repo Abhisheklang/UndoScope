@@ -78,19 +78,21 @@ jobs:
           name: undoscope-macos-x86_64
           path: undoscope-macos-x86_64
 
+  # Publish Linux and Windows as soon as they succeed. This job
+  # does not wait on the macOS build at all, so a macOS job stuck
+  # in the runner queue, cancelled or failed cannot block finished
+  # binaries. The macOS downloads are added by the job below when
+  # that build succeeds.
   release:
     name: publish the release
-    needs: [build, build-macos]
-    # Publish as soon as the Linux and Windows builds succeed, even
-    # if the macOS job was cancelled in the runner queue or failed.
-    # A cancelled macOS job must not block finished binaries.
-    if: ${{ always() && needs.build.result == 'success' }}
+    needs: [build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: undoscope-{linux,windows}*
           path: dist
           merge-multiple: true
       # Upload with the gh CLI. Updating an existing release through
@@ -125,4 +127,38 @@ jobs:
           else
             gh release create "$TAG" dist/* \
               --title "UndoScope $TAG" --notes-file notes.md
+          fi
+
+  release-macos:
+    name: add macOS downloads
+    needs: [build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: undoscope-macos*
+          path: dist
+          merge-multiple: true
+      - name: Upload macOS downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag_name || github.ref_name }}
+        shell: bash
+        run: |
+          ls -l dist
+          # The main publish job normally creates the release first.
+          # If macOS finished first, wait briefly for it, then create
+          # the release here so the downloads still land.
+          for i in $(seq 1 30); do
+            gh release view "$TAG" >/dev/null 2>&1 && break
+            sleep 10
+          done
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "UndoScope $TAG" \
+              --notes "UndoScope $TAG: local file history that names what changed. Downloads are attached below."
           fi
