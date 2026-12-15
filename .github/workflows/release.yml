@@ -86,24 +86,43 @@ jobs:
     # A cancelled macOS job must not block finished binaries.
     if: ${{ always() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag_name || github.ref_name }}
-          files: dist/*
-          body: |
-            UndoScope ${{ inputs.tag_name || github.ref_name }}: local file history that names what changed.
+      # Upload with the gh CLI. Updating an existing release through
+      # action-gh-release failed with "Resource not accessible by
+      # integration" when the release was created outside Actions,
+      # so an existing release only gets its downloads uploaded.
+      - name: Publish downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag_name || github.ref_name }}
+        shell: bash
+        run: |
+          cat > notes.md <<EOF
+          UndoScope $TAG: local file history that names what changed.
 
-            The web UI now fits phone, tablet and desktop widths:
-            navigation wraps instead of clipping, buttons and fields
-            have full touch height, fields use a size that stops
-            phones zooming on focus, and tables stay inside the
-            screen on narrow phones.
+          The web UI now fits phone, tablet and desktop widths:
+          navigation wraps instead of clipping, buttons and fields
+          have full touch height, fields use a size that stops
+          phones zooming on focus, and tables stay inside the
+          screen on narrow phones.
 
-            Downloads are attached below. They are unsigned; on
-            macOS, right-click and choose Open the first time. Or
-            build from source with `cargo build --release`.
+          Downloads are attached below. They are unsigned; on
+          macOS, right-click and choose Open the first time. Or
+          build from source with \`cargo build --release\`.
+          EOF
+          ls -l dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file notes.md || \
+              echo "Release notes edit was refused; downloads are attached."
+          else
+            gh release create "$TAG" dist/* \
+              --title "UndoScope $TAG" --notes-file notes.md
+          fi
