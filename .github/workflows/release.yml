@@ -4,9 +4,15 @@ on:
   push:
     tags: ["v*"]
   # Tags created through the API do not always fire the push trigger;
-  # a manual dispatch on the tag is the fallback and builds the same
-  # release.
+  # a manual dispatch is the fallback. Dispatching from main with a
+  # tag name rebuilds that release with the current workflow, which
+  # a rerun of an old run cannot do.
   workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag to publish, for example v2.1.0"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -75,6 +81,10 @@ jobs:
   release:
     name: publish the release
     needs: [build, build-macos]
+    # Publish as soon as the Linux and Windows builds succeed, even
+    # if the macOS job was cancelled in the runner queue or failed.
+    # A cancelled macOS job must not block finished binaries.
+    if: ${{ always() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -83,22 +93,17 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
           files: dist/*
           body: |
-            UndoScope ${{ github.ref_name }}: local file history that names what changed.
+            UndoScope ${{ inputs.tag_name || github.ref_name }}: local file history that names what changed.
 
-            This release adds chunk-level dedup (a small edit to a large
-            file stores only the chunks that changed; a 24 MiB file
-            edited 50 times is held in about 1.3 MB instead of 1.26 GB of
-            whole copies), whole-machine mode (one process watching the
-            folders in a config file, each with its own store, the web
-            UI switching between them), and an optional encrypted store
-            (contents encrypted at rest under a passphrase; the index is
-            not encrypted, and the README's honest limits say exactly
-            what that does and does not protect). Stores from v1 are
-            migrated in place on first open.
+            The web UI now fits phone, tablet and desktop widths:
+            navigation wraps instead of clipping, buttons and fields
+            have full touch height, fields use a size that stops
+            phones zooming on focus, and tables stay inside the
+            screen on narrow phones.
 
-            Binaries: Linux x86_64, Windows x86_64, macOS arm64 and
-            macOS x86_64. They are unsigned; on macOS, right-click and
-            choose Open the first time. Or build from source with
-            `cargo build --release`.
+            Downloads are attached below. They are unsigned; on
+            macOS, right-click and choose Open the first time. Or
+            build from source with `cargo build --release`.
