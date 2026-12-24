@@ -16,7 +16,6 @@ a line diff.
 
 ![A short recording of the UndoScope web UI](screenshots/undoscope-demo.gif)
 
-[Watch the full recording (MP4)](screenshots/undoscope-demo.mp4)
 
 ![The timeline, with changes named as events](screenshots/timeline-light.png)
 
