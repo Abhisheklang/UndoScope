@@ -1,0 +1,16 @@
+eval/cases/js-add-fn/after.js --- JavaScript
+14      }
+15      return `${count} ${plural}`;
+16    }
+   18 export function formatBytes(bytes) {
+   19   const units = ["B", "KB", "MB", "GB"];
+   20   let value = bytes;
+   21   let unit = 0;
+   22   while (value >= 1024 && unit < units.length - 1) {
+   23     value = value / 1024;
+   24     unit += 1;
+   25   }
+   26   const rounded = unit === 0 ? String(value) : value.toFixed(1);
+   27   return `${rounded} ${units[unit]}`;
+   28 }
+

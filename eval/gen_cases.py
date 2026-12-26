@@ -52,7 +52,8 @@ def write_case(name, ext, before, after, source, expected, group=None):
     with open(os.path.join(d, f"after.{ext}"), "w") as f:
         f.write(after)
     truth = {"language": {"ts": "typescript", "py": "python", "rs": "rust",
-                          "md": "markdown", "txt": "text"}[ext],
+                          "md": "markdown", "txt": "text",
+                          "js": "javascript", "tsx": "tsx"}[ext],
              "source": source, "expected": expected}
     if group:
         truth["group"] = group

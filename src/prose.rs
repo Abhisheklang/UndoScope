@@ -11,18 +11,20 @@ use crate::semantic::{self, SemEvent};
 // Matching works the way the code engine's does. Blocks with identical
 // text pair up exactly, and the ones whose order changed are moves.
 // What is left pairs up by similarity: headings become renames,
-// paragraphs and list items become edits. Code blocks pair up exactly
-// or not at all; an unmatched code block gets no event, because there
-// is no honest prose sentence for it, and the line diff still shows it.
+// paragraphs and list items become edits, and code blocks become
+// code-block edits or plain additions and removals. A heading rename
+// claimed by position alone needs the following block to corroborate
+// it; a deleted section plus an unrelated new one is not a rename.
 
 const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
 // A heading rename can change most of the words ("Configuration
 // options" to "Configuration settings" scores a third), so the bar is
-// lower than for paragraphs, and a lone unmatched heading on each side
-// at the same level also pairs, by position, at a middling confidence.
+// lower than for paragraphs. A lone unmatched heading on each side
+// at the same level also pairs by position, at a middling similarity,
+// when the following block corroborates it.
 const HEADING_RENAME_MIN: f64 = 0.3;
-const HEADING_POSITIONAL_CONFIDENCE: f64 = 0.6;
+const HEADING_POSITIONAL_CONFIDENCE: f64 = 0.5;
 // A paragraph edit keeps most of its words. Below this the honest
 // report is a removal plus an addition, not an edit.
 const EDIT_MIN: f64 = 0.55;
@@ -55,14 +57,22 @@ fn make_block(kind: BlockKind, level: u8, raw: &str) -> Block {
     }
 }
 
+fn extension(path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).next()?;
+    let (_, ext) = name.rsplit_once('.')?;
+    if ext.is_empty() {
+        None
+    } else {
+        Some(ext.to_ascii_lowercase())
+    }
+}
+
 pub fn is_prose(path: &str) -> bool {
-    let ext = path.rsplit('.').next().unwrap_or("");
-    matches!(ext, "md" | "markdown" | "txt")
+    matches!(extension(path).as_deref(), Some("md" | "markdown" | "txt"))
 }
 
 fn is_markdown(path: &str) -> bool {
-    let ext = path.rsplit('.').next().unwrap_or("");
-    matches!(ext, "md" | "markdown")
+    matches!(extension(path).as_deref(), Some("md" | "markdown"))
 }
 
 // How a paragraph is named in an event: its opening, cut short. The
@@ -110,7 +120,10 @@ fn list_marker(line: &str) -> Option<usize> {
     while i < bytes.len() && bytes[i] == b' ' {
         i += 1;
     }
-    if i > 3 || i >= bytes.len() {
+    // Nested list items indent past three spaces. Six is the bound:
+    // deeper than that is an indented code block more often than a
+    // list, and misreading code as list items invents events.
+    if i > 6 || i >= bytes.len() {
         return None;
     }
     let content_after = |j: usize| -> Option<usize> {
@@ -163,6 +176,22 @@ fn split_markdown(src: &str) -> Vec<Block> {
     let lines: Vec<&str> = src.lines().collect();
     let mut blocks = Vec::new();
     let mut i = 0;
+    // Front matter is one opaque block. Splitting it as Markdown
+    // turned YAML lines into paragraphs and its closing fence into
+    // a setext underline.
+    if lines.first().map(|l| l.trim()) == Some("---") {
+        if let Some(end) = lines[1..]
+            .iter()
+            .position(|l| matches!(l.trim(), "---" | "..."))
+        {
+            blocks.push(make_block(
+                BlockKind::Code,
+                0,
+                &lines[..end + 2].join("\n"),
+            ));
+            i = end + 2;
+        }
+    }
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim();
@@ -211,6 +240,22 @@ fn split_markdown(src: &str) -> Vec<Block> {
             blocks.push(make_block(BlockKind::ListItem, 0, &parts.join(" ")));
             continue;
         }
+        // A setext heading: a text line underlined with === or ---.
+        if i + 1 < lines.len() {
+            let under = lines[i + 1].trim();
+            let level = if !under.is_empty() && under.chars().all(|c| c == '=') {
+                Some(1)
+            } else if under.len() >= 2 && under.chars().all(|c| c == '-') {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(level) = level {
+                blocks.push(make_block(BlockKind::Heading, level, trimmed));
+                i += 2;
+                continue;
+            }
+        }
         let mut text = vec![line];
         i += 1;
         while i < lines.len() {
@@ -253,6 +298,29 @@ type Key = (BlockKind, u8, String);
 
 fn key(b: &Block) -> Key {
     (b.kind, b.level, b.text.clone())
+}
+
+fn edit_similarity(a: &Block, b: &Block) -> f64 {
+    let set = semantic::jaccard(&a.tokens, &b.tokens);
+    let bigrams = |text: &str| -> HashSet<(String, String)> {
+        let words: Vec<String> = text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
+            .map(|t| t.to_string())
+            .collect();
+        words
+            .windows(2)
+            .map(|w| (w[0].clone(), w[1].clone()))
+            .collect()
+    };
+    let (ba, bb) = (bigrams(&a.text), bigrams(&b.text));
+    if ba.is_empty() || bb.is_empty() {
+        return set;
+    }
+    let inter = ba.intersection(&bb).count() as f64;
+    let union = ba.union(&bb).count() as f64;
+    0.7 * set + 0.3 * (inter / union)
 }
 
 fn compare(old: Vec<Block>, new: Vec<Block>) -> Vec<SemEvent> {
@@ -323,7 +391,19 @@ fn compare(old: Vec<Block>, new: Vec<Block>) -> Vec<SemEvent> {
         .collect();
     if lone_old.len() == 1 && lone_new.len() == 1 {
         let (i, j) = (lone_old[0], lone_new[0]);
-        if old[i].level == new[j].level {
+        // Position alone is not evidence: a section deleted and an
+        // unrelated section added in one save has exactly this
+        // shape. The block after the heading must corroborate the
+        // rename, by being the same block or a similar one.
+        let corroborated = match (old.get(i + 1), new.get(j + 1)) {
+            (Some(a), Some(b)) => {
+                a.kind == b.kind
+                    && (a.text == b.text
+                        || semantic::jaccard(&a.tokens, &b.tokens) >= EDIT_MIN)
+            }
+            _ => false,
+        };
+        if old[i].level == new[j].level && corroborated {
             paired_old.insert(i);
             paired_new.insert(j);
             renames.insert(i, (j, HEADING_POSITIONAL_CONFIDENCE));
@@ -332,18 +412,22 @@ fn compare(old: Vec<Block>, new: Vec<Block>) -> Vec<SemEvent> {
 
     let mut edit_scores: Vec<(f64, usize, usize)> = Vec::new();
     for (i, b) in old.iter().enumerate() {
-        if !matches!(b.kind, BlockKind::Paragraph | BlockKind::ListItem)
-            || old_match[i].is_some()
-            || paired_old.contains(&i)
-        {
+        if old_match[i].is_some() || paired_old.contains(&i) {
             continue;
         }
         for (j, nb) in new.iter().enumerate() {
             if nb.kind != b.kind || new_match[j].is_some() || paired_new.contains(&j) {
                 continue;
             }
-            let s = semantic::jaccard(&b.tokens, &nb.tokens);
-            if s >= EDIT_MIN {
+            // Token-set similarity alone scores a full word reorder
+            // as a perfect edit. Blending in adjacent-token-pair
+            // similarity keeps word order and repetition in the
+            // judgement.
+            let s = edit_similarity(b, nb);
+            // A code block changing one flag in a short command is
+            // an edit at a lower similarity than a paragraph needs.
+            let min = if b.kind == BlockKind::Code { 0.4 } else { EDIT_MIN };
+            if s >= min {
                 edit_scores.push((s, i, j));
             }
         }
@@ -372,6 +456,28 @@ fn compare(old: Vec<Block>, new: Vec<Block>) -> Vec<SemEvent> {
     for (k, &(i, _)) in pairs.iter().enumerate() {
         if !in_lis[k] {
             moved.insert(i);
+        }
+    }
+    // When two neighbours swap, order alone cannot say which one
+    // moved, and the LIS blames whichever it drops. Blame the one
+    // that travelled further instead, as the code engine does.
+    for k in 0..pairs.len().saturating_sub(1) {
+        let (a_old, a_new) = pairs[k];
+        let (b_old, b_new) = pairs[k + 1];
+        if a_old < b_old {
+            continue;
+        }
+        if moved.contains(&a_old) == moved.contains(&b_old) {
+            continue;
+        }
+        let disp_a = a_old.abs_diff(a_new);
+        let disp_b = b_old.abs_diff(b_new);
+        if moved.contains(&a_old) && disp_b > disp_a {
+            moved.remove(&a_old);
+            moved.insert(b_old);
+        } else if moved.contains(&b_old) && disp_a > disp_b {
+            moved.remove(&b_old);
+            moved.insert(a_old);
         }
     }
 
@@ -450,12 +556,21 @@ fn compare(old: Vec<Block>, new: Vec<Block>) -> Vec<SemEvent> {
             continue;
         }
         if let Some(&(j, conf)) = edits.get(&i) {
-            events.push(SemEvent::detected(
-                "paragraph-edited",
-                &excerpt(&b.text),
-                &excerpt(&new[j].text),
-                conf,
-            ));
+            if b.kind == BlockKind::Code {
+                events.push(SemEvent::detected(
+                    "code-block-edited",
+                    &excerpt(&b.text),
+                    &excerpt(&new[j].text),
+                    conf,
+                ));
+            } else {
+                events.push(SemEvent::detected(
+                    "paragraph-edited",
+                    &excerpt(&b.text),
+                    &excerpt(&new[j].text),
+                    conf,
+                ));
+            }
             continue;
         }
         match b.kind {
@@ -463,7 +578,9 @@ fn compare(old: Vec<Block>, new: Vec<Block>) -> Vec<SemEvent> {
             BlockKind::Paragraph | BlockKind::ListItem => {
                 events.push(SemEvent::plain("paragraph-removed", &excerpt(&b.text)))
             }
-            BlockKind::Code => {}
+            BlockKind::Code => {
+                events.push(SemEvent::plain("code-block-removed", &excerpt(&b.text)))
+            }
         }
     }
     for (j, b) in new.iter().enumerate() {
@@ -475,7 +592,9 @@ fn compare(old: Vec<Block>, new: Vec<Block>) -> Vec<SemEvent> {
             BlockKind::Paragraph | BlockKind::ListItem => {
                 events.push(SemEvent::plain("paragraph-added", &excerpt(&b.text)))
             }
-            BlockKind::Code => {}
+            BlockKind::Code => {
+                events.push(SemEvent::plain("code-block-added", &excerpt(&b.text)))
+            }
         }
     }
     events
@@ -569,11 +688,29 @@ mod tests {
     }
 
     #[test]
-    fn code_block_change_gets_no_event() {
+    fn code_block_change_is_an_event() {
         let old = "# Doc\n\n```sh\nrun --fast\n```\n\nText.\n";
         let new = "# Doc\n\n```sh\nrun --slow\n```\n\nText.\n";
         let evs = analyze_prose("a.md", old.as_bytes(), new.as_bytes());
-        assert!(evs.is_empty());
+        assert_eq!(kinds(&evs), vec!["code-block-edited"], "{evs:?}");
+    }
+
+    #[test]
+    fn deleted_section_plus_unrelated_section_is_not_a_rename() {
+        let old = "# Doc\n\n## Roadmap\n\nShipping plans for the spring release train.\n";
+        let new = "# Doc\n\n## Cooking\n\nRice takes twenty minutes once the water boils.\n";
+        let evs = analyze_prose("a.md", old.as_bytes(), new.as_bytes());
+        assert!(!evs.iter().any(|e| e.kind == "heading-renamed"), "{evs:?}");
+        assert!(evs.iter().any(|e| e.kind == "heading-removed"), "{evs:?}");
+        assert!(evs.iter().any(|e| e.kind == "heading-added"), "{evs:?}");
+    }
+
+    #[test]
+    fn setext_heading_and_uppercase_extension() {
+        let old = "Guide\n=====\n\nConfiguration options\n---------------------\n\nSet the port.\n";
+        let new = "Guide\n=====\n\nConfiguration settings\n----------------------\n\nSet the port.\n";
+        let evs = analyze_prose("a.MD", old.as_bytes(), new.as_bytes());
+        assert_eq!(kinds(&evs), vec!["heading-renamed"], "{evs:?}");
     }
 
     #[test]

@@ -1,0 +1,11 @@
+{
+  "expected": [
+    {
+      "kind": "function-renamed",
+      "subject": "NoteRow",
+      "to": "NoteListRow"
+    }
+  ],
+  "language": "tsx",
+  "source": "hand-written fixture added 2026-12-26; .tsx had no eval case before"
+}

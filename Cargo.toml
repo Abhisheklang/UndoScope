@@ -1,9 +1,14 @@
 [package]
 name = "undoscope"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 description = "Local file history for a folder, with named events for code and prose changes"
 license = "MIT"
+rust-version = "1.85"
+repository = "https://github.com/Abhisheklang/UndoScope"
+readme = "README.md"
+keywords = ["file-history", "version-history", "watcher"]
+categories = ["command-line-utilities", "filesystem"]
 
 [lib]
 name = "undoscope"
@@ -12,6 +17,13 @@ path = "src/lib.rs"
 [[bin]]
 name = "undoscope"
 path = "src/main.rs"
+
+# The eval harness is a development tool, not part of the shipped
+# release. It is the only user of serde/serde_json below. Release
+# builds select --bin undoscope so this is not built for downloads.
+[[bin]]
+name = "eval"
+path = "src/bin/eval.rs"
 
 [dependencies]
 argon2 = "0.5"

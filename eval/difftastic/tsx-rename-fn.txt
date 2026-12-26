@@ -1,0 +1,24 @@
+eval/cases/tsx-rename-fn/after.tsx --- 1/2 --- TypeScript TSX
+ 5      updatedAt: string;
+ 6      pinned: boolean;
+ 7    }
+ 8    
+ 9    export function NoteRow(props: NoteRowProps) {
+    9 export function NoteListRow(props: NoteRowProps) {
+   10   return (
+   11     <li className="note-row">
+   12       <span className="note-title">{props.title}</span>
+   13       <span className="muted">{props.updatedAt}</span>
+
+eval/cases/tsx-rename-fn/after.tsx --- 2/2 --- TypeScript TSX
+19    export function NoteList(props: { notes: NoteRowProps[] }) {
+20      return (
+21        <ul className="note-list">
+22          {props.notes.map((note) => (
+23            <NoteRow
+   23         <NoteListRow
+   24           key={note.title}
+   25           title={note.title}
+   26           updatedAt={note.updatedAt}
+   27           pinned={note.pinned}
+

@@ -4,7 +4,7 @@ use tree_sitter::{Language, Node, Parser};
 // The semantic engine: for two versions of a code file it compares syntax
 // trees and reports what changed as named events, instead of a line diff.
 // A rename is a similarity judgement, never a certainty, so rename and
-// move events carry a confidence and are marked detected in the output.
+// move events carry a similarity score and are marked detected in the output.
 
 const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -22,15 +22,40 @@ const MOVE_CONFIDENCE: f64 = 0.9;
 pub enum Lang {
     Rust,
     TypeScript,
+    // .tsx needs the TSX grammar: the plain TypeScript grammar
+    // cannot parse JSX, so every .tsx file with JSX in it used to
+    // fail extraction and silently produce no events at all.
+    Tsx,
     JavaScript,
     Python,
 }
 
+impl Lang {
+    // Languages whose functions can plausibly move between each
+    // other. A Python function disappearing and a Rust function
+    // appearing with similar tokens is not a move.
+    fn family(&self) -> u8 {
+        match self {
+            Lang::Rust => 0,
+            Lang::Python => 1,
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript => 2,
+        }
+    }
+}
+
 pub fn language_for(path: &str) -> Option<Lang> {
-    let ext = path.rsplit('.').next()?;
-    match ext {
+    // The extension is what follows the last dot in the last path
+    // component, matched case-insensitively. A file literally named
+    // "rs" has no extension and is not Rust.
+    let name = path.rsplit(['/', '\\']).next()?;
+    let (_, ext) = name.rsplit_once('.')?;
+    if ext.is_empty() {
+        return None;
+    }
+    match ext.to_ascii_lowercase().as_str() {
         "rs" => Some(Lang::Rust),
-        "ts" | "tsx" | "mts" | "cts" => Some(Lang::TypeScript),
+        "ts" | "mts" | "cts" => Some(Lang::TypeScript),
+        "tsx" => Some(Lang::Tsx),
         "js" | "jsx" | "mjs" | "cjs" => Some(Lang::JavaScript),
         "py" => Some(Lang::Python),
         _ => None,
@@ -41,10 +66,40 @@ fn language_of(lang: Lang) -> Language {
     match lang {
         Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
         Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
         Lang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
         Lang::Python => tree_sitter_python::LANGUAGE.into(),
     }
 }
+
+// Every event kind the engines can produce, for validating a
+// --kind filter instead of silently matching nothing.
+pub const EVENT_KINDS: &[&str] = &[
+    "function-added",
+    "function-removed",
+    "function-renamed",
+    "signature-changed",
+    "body-changed",
+    "type-added",
+    "type-removed",
+    "import-changed",
+    "file-created",
+    "file-deleted",
+    "file-renamed",
+    "block-moved",
+    "block-moved-across-files",
+    "heading-added",
+    "heading-removed",
+    "heading-renamed",
+    "section-moved",
+    "paragraph-added",
+    "paragraph-removed",
+    "paragraph-edited",
+    "paragraph-moved",
+    "code-block-added",
+    "code-block-removed",
+    "code-block-edited",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ItemKind {
@@ -100,13 +155,14 @@ impl SemEvent {
 }
 
 // One line of the timeline for a semantic event. Detected events say so
-// in plain words, with the number attached.
+// in plain words. The number is a similarity score between the two
+// versions, not a calibrated probability, and it is named that way.
 pub fn sentence(ev: &SemEvent) -> String {
     match ev.kind.as_str() {
         "function-added" => format!("added function `{}`", ev.subject),
         "function-removed" => format!("removed function `{}`", ev.subject),
         "function-renamed" => format!(
-            "renamed `{}` to {} (detected, {:.2} confidence)",
+            "renamed `{}` to {} (detected, {:.2} similarity)",
             ev.subject,
             ev.detail,
             ev.confidence.unwrap_or(0.0)
@@ -119,13 +175,11 @@ pub fn sentence(ev: &SemEvent) -> String {
         "file-created" => "created this file".to_string(),
         "file-deleted" => "deleted this file".to_string(),
         "file-renamed" => format!("renamed from `{}` (detected)", ev.detail),
-        "block-moved" => format!(
-            "moved `{}` within the file (detected, {:.2} confidence)",
-            ev.subject,
-            ev.confidence.unwrap_or(0.0)
-        ),
+        // A move's stored number is a fixed marker, not a measured
+        // score, so the sentence does not print it as one.
+        "block-moved" => format!("moved `{}` within the file (detected)", ev.subject),
         "block-moved-across-files" => format!(
-            "moved `{}` {} (detected, {:.2} confidence)",
+            "moved `{}` {} (detected, {:.2} similarity)",
             ev.subject,
             ev.detail,
             ev.confidence.unwrap_or(0.0)
@@ -133,26 +187,24 @@ pub fn sentence(ev: &SemEvent) -> String {
         "heading-added" => format!("added the heading `{}`", ev.subject),
         "heading-removed" => format!("removed the heading `{}`", ev.subject),
         "heading-renamed" => format!(
-            "renamed the heading `{}` to {} (detected, {:.2} confidence)",
+            "renamed the heading `{}` to {} (detected, {:.2} similarity)",
             ev.subject,
             ev.detail,
             ev.confidence.unwrap_or(0.0)
         ),
-        "section-moved" => format!(
-            "moved the section `{}` (detected, {:.2} confidence)",
-            ev.subject,
-            ev.confidence.unwrap_or(0.0)
-        ),
+        "section-moved" => format!("moved the section `{}` (detected)", ev.subject),
         "paragraph-added" => format!("added a paragraph: `{}`", ev.subject),
         "paragraph-removed" => format!("removed a paragraph: `{}`", ev.subject),
         "paragraph-edited" => format!(
-            "edited the paragraph `{}` (detected, {:.2} confidence)",
+            "edited the paragraph `{}` (detected, {:.2} similarity)",
             ev.subject,
             ev.confidence.unwrap_or(0.0)
         ),
-        "paragraph-moved" => format!(
-            "moved the paragraph `{}` (detected, {:.2} confidence)",
-            ev.subject,
+        "paragraph-moved" => format!("moved the paragraph `{}` (detected)", ev.subject),
+        "code-block-added" => "added a code block".to_string(),
+        "code-block-removed" => "removed a code block".to_string(),
+        "code-block-edited" => format!(
+            "edited a code block (detected, {:.2} similarity)",
             ev.confidence.unwrap_or(0.0)
         ),
         _ => format!("{} {}", ev.kind, ev.subject),
@@ -239,6 +291,9 @@ struct Collector<'a> {
     items: Vec<Item>,
     // Enclosing class or impl names, so a method reads as Class::method.
     containers: Vec<String>,
+    // Decorator text waiting to join the next item's signature, so
+    // adding or removing a decorator reads as a signature change.
+    prefix: Option<String>,
 }
 
 impl<'a> Collector<'a> {
@@ -248,9 +303,13 @@ impl<'a> Collector<'a> {
     }
 
     fn qualified(&self, name: &str) -> String {
-        match self.containers.last() {
-            Some(c) => format!("{c}::{name}"),
-            None => name.to_string(),
+        // The full container path, not just the innermost name:
+        // a::foo and b::foo are different functions and must not
+        // pair up as one.
+        if self.containers.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}::{name}", self.containers.join("::"))
         }
     }
 
@@ -258,12 +317,19 @@ impl<'a> Collector<'a> {
     // block, the body is the block itself. A declaration without a body
     // keeps the whole text as its signature.
     fn fn_item(&mut self, node: Node, name: String) {
+        if node.has_error() {
+            return;
+        }
         let (signature, body) = match node.child_by_field_name("body") {
             Some(b) => (
                 normalize(&node_text(self.source, node)[..b.start_byte() - node.start_byte()]),
                 normalize(node_text(self.source, b)),
             ),
             None => (normalize(node_text(self.source, node)), String::new()),
+        };
+        let signature = match self.prefix.take() {
+            Some(prefix) => format!("{prefix} {signature}"),
+            None => signature,
         };
         self.items.push(make_item(
             ItemKind::Function,
@@ -277,6 +343,9 @@ impl<'a> Collector<'a> {
     // A type-like node: the header runs to the first brace or semicolon,
     // the rest is the body.
     fn type_item(&mut self, node: Node, name: String) {
+        if node.has_error() {
+            return;
+        }
         let text = node_text(self.source, node);
         let cut = text
             .char_indices()
@@ -293,6 +362,9 @@ impl<'a> Collector<'a> {
     }
 
     fn import_item(&mut self, node: Node) {
+        if node.has_error() {
+            return;
+        }
         let text = normalize(node_text(self.source, node));
         self.items.push(make_item(
             ItemKind::Import,
@@ -311,6 +383,14 @@ impl<'a> Collector<'a> {
         let kind = node.kind();
         match self.lang {
             Lang::Rust => match kind {
+                "mod_item" => {
+                    if let Some(name) = self.name_field(node) {
+                        self.containers.push(name);
+                        self.visit_children(node);
+                        self.containers.pop();
+                        return;
+                    }
+                }
                 "impl_item" => {
                     let container = node
                         .child_by_field_name("type")
@@ -324,7 +404,11 @@ impl<'a> Collector<'a> {
                 }
                 "function_item" => {
                     if let Some(name) = self.name_field(node) {
-                        self.fn_item(node, name);
+                        self.fn_item(node, name.clone());
+                        self.containers.push(name);
+                        self.visit_children(node);
+                        self.containers.pop();
+                        return;
                     }
                 }
                 "struct_item" | "enum_item" | "type_item" | "trait_item" | "union_item" => {
@@ -336,6 +420,20 @@ impl<'a> Collector<'a> {
                 _ => {}
             },
             Lang::Python => match kind {
+                "decorated_definition" => {
+                    let mut cursor = node.walk();
+                    let decorators: Vec<String> = node
+                        .children(&mut cursor)
+                        .filter(|c| c.kind() == "decorator")
+                        .map(|c| normalize(node_text(self.source, c)))
+                        .collect();
+                    if !decorators.is_empty() {
+                        self.prefix = Some(decorators.join(" "));
+                    }
+                    self.visit_children(node);
+                    self.prefix = None;
+                    return;
+                }
                 "class_definition" => {
                     if let Some(name) = self.name_field(node) {
                         // The class itself is a type item, but its body is
@@ -347,9 +445,10 @@ impl<'a> Collector<'a> {
                             Some(b) => normalize(&text[..b.start_byte() - node.start_byte()]),
                             None => normalize(text),
                         };
+                        let qualified = self.qualified(&name);
                         self.items.push(make_item(
                             ItemKind::Type,
-                            name.clone(),
+                            qualified,
                             signature,
                             String::new(),
                             node.start_byte(),
@@ -362,14 +461,18 @@ impl<'a> Collector<'a> {
                 }
                 "function_definition" => {
                     if let Some(name) = self.name_field(node) {
-                        self.fn_item(node, name);
+                        self.fn_item(node, name.clone());
+                        self.containers.push(name);
+                        self.visit_children(node);
+                        self.containers.pop();
+                        return;
                     }
                 }
                 "import_statement" | "import_from_statement" => self.import_item(node),
                 _ => {}
             },
-            Lang::TypeScript | Lang::JavaScript => match kind {
-                "class_declaration" => {
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript => match kind {
+                "class_declaration" | "abstract_class_declaration" => {
                     if let Some(name) = self.name_field(node) {
                         // Same rule as Python classes: the header is the
                         // item, the methods are items of their own.
@@ -393,10 +496,14 @@ impl<'a> Collector<'a> {
                 }
                 "function_declaration" | "method_definition" => {
                     if let Some(name) = self.name_field(node) {
-                        self.fn_item(node, name);
+                        self.fn_item(node, name.clone());
+                        self.containers.push(name);
+                        self.visit_children(node);
+                        self.containers.pop();
+                        return;
                     }
                 }
-                "interface_declaration" | "type_alias_declaration" => {
+                "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
                     if let Some(name) = self.name_field(node) {
                         self.type_item(node, name);
                     }
@@ -426,21 +533,26 @@ impl<'a> Collector<'a> {
     }
 }
 
-fn extract(lang: Lang, source: &[u8]) -> Option<Vec<Item>> {
+// Extraction is partial on a parse error: items whose own subtree
+// parses cleanly are still collected, and the error is reported
+// alongside so the caller can refuse add/remove claims it cannot
+// support. All-or-nothing meant one syntax error silenced the
+// whole file, and the fix-up save after it compared against the
+// broken version and named nothing either.
+fn extract(lang: Lang, source: &[u8]) -> Option<(Vec<Item>, bool)> {
     let mut parser = Parser::new();
     parser.set_language(&language_of(lang)).ok()?;
     let tree = parser.parse(source, None)?;
-    if tree.root_node().has_error() {
-        return None;
-    }
+    let has_error = tree.root_node().has_error();
     let mut collector = Collector {
         source,
         lang,
         items: Vec::new(),
         containers: Vec::new(),
+        prefix: None,
     };
     collector.visit(tree.root_node());
-    Some(collector.items)
+    Some((collector.items, has_error))
 }
 
 // How much two items look like the same item under a new name. The
@@ -455,6 +567,32 @@ fn rename_score(old: &Item, new: &Item) -> (f64, f64, f64) {
         0.5 * shape + 0.5 * body
     };
     (combined, body, shape)
+}
+
+// A rename claim needs evidence in the body. Two empty bodies, two
+// `pass` bodies, or two one-line getters share almost no tokens,
+// and pairing them at full similarity was a false positive factory:
+// any deleted stub plus any added stub read as a rename. The claim
+// needs at least three distinct shared body tokens, and a short
+// body caps the reported similarity instead of printing 1.00.
+fn rename_plausible(old: &Item, new: &Item, score: f64, body: f64, shape: f64) -> Option<f64> {
+    if score < RENAME_SCORE || (body < RENAME_BODY_MIN && shape < RENAME_SHAPE_MIN) {
+        return None;
+    }
+    let shared = old.body_tokens.intersection(&new.body_tokens).count();
+    // A short body can still carry a rename when it is byte-identical
+    // and the signature shape is distinctive (a return type, typed
+    // parameters). An empty body, a bare `pass`, or a plain getter
+    // signature has neither, and stays unclaimed.
+    let exact_short = shared >= 1
+        && old.body == new.body
+        && shape >= RENAME_SHAPE_MIN
+        && old.shape_tokens.len() >= 3;
+    if shared < 3 && !exact_short {
+        return None;
+    }
+    let capped = if shared < 8 { score.min(0.85) } else { score };
+    Some(capped)
 }
 
 struct MatchedPair {
@@ -499,7 +637,7 @@ pub(crate) fn longest_increasing_subsequence(seq: &[usize]) -> Vec<bool> {
     in_lis
 }
 
-fn compare(old_items: Vec<Item>, new_items: Vec<Item>) -> Vec<SemEvent> {
+fn compare(old_items: Vec<Item>, new_items: Vec<Item>, allow_unpaired: bool) -> Vec<SemEvent> {
     let mut events = Vec::new();
 
     // Pair items up by (kind, name), in file order. Duplicate names pair
@@ -599,6 +737,15 @@ fn compare(old_items: Vec<Item>, new_items: Vec<Item>) -> Vec<SemEvent> {
         }
     }
 
+    // When either side failed to parse, unpaired items prove
+    // nothing: the missing function may be inside the broken
+    // region. Matched-pair changes above still stand.
+    let (old_left, new_left) = if allow_unpaired {
+        (old_left, new_left)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     // Unpaired items: try renames for functions, then report the rest
     // as plain additions and removals. Types are not rename-matched;
     // a renamed type reads as a removal plus an addition, honestly.
@@ -612,7 +759,8 @@ fn compare(old_items: Vec<Item>, new_items: Vec<Item>) -> Vec<SemEvent> {
                 continue;
             }
             let (score, body, shape) = rename_score(&old_items[o], &new_items[n]);
-            if score >= RENAME_SCORE && (body >= RENAME_BODY_MIN || shape >= RENAME_SHAPE_MIN) {
+            if let Some(score) = rename_plausible(&old_items[o], &new_items[n], score, body, shape)
+            {
                 scored.push((score, o, n));
             }
         }
@@ -644,12 +792,13 @@ fn compare(old_items: Vec<Item>, new_items: Vec<Item>) -> Vec<SemEvent> {
         match item.kind {
             ItemKind::Function => events.push(SemEvent::plain("function-removed", &item.name)),
             ItemKind::Type => events.push(SemEvent::plain("type-removed", &item.name)),
-            ItemKind::Import => events.push(SemEvent::detected(
-                "import-changed",
-                &item.name,
-                "removed",
-                1.0,
-            )),
+            ItemKind::Import => events.push(SemEvent {
+                kind: "import-changed".to_string(),
+                subject: item.name.clone(),
+                detail: "removed".to_string(),
+                confidence: None,
+                detected: false,
+            }),
         }
     }
     for &n in &new_left {
@@ -660,12 +809,13 @@ fn compare(old_items: Vec<Item>, new_items: Vec<Item>) -> Vec<SemEvent> {
         match item.kind {
             ItemKind::Function => events.push(SemEvent::plain("function-added", &item.name)),
             ItemKind::Type => events.push(SemEvent::plain("type-added", &item.name)),
-            ItemKind::Import => events.push(SemEvent::detected(
-                "import-changed",
-                &item.name,
-                "added",
-                1.0,
-            )),
+            ItemKind::Import => events.push(SemEvent {
+                kind: "import-changed".to_string(),
+                subject: item.name.clone(),
+                detail: "added".to_string(),
+                confidence: None,
+                detected: false,
+            }),
         }
     }
 
@@ -676,17 +826,29 @@ fn compare(old_items: Vec<Item>, new_items: Vec<Item>) -> Vec<SemEvent> {
     // A caller that also changed something else keeps its event.
     if !renames.is_empty() {
         let mut bodies: HashMap<&str, (&str, &str)> = HashMap::new();
+        let mut signatures: HashMap<&str, (&str, &str)> = HashMap::new();
         for p in &matched {
             bodies.insert(
                 old_items[p.old_idx].name.as_str(),
                 (&old_items[p.old_idx].body, &new_items[p.new_idx].body),
             );
+            signatures.insert(
+                old_items[p.old_idx].name.as_str(),
+                (
+                    &old_items[p.old_idx].signature,
+                    &new_items[p.new_idx].signature,
+                ),
+            );
         }
         events.retain(|ev| {
-            if ev.kind != "body-changed" {
-                return true;
-            }
-            let Some((old_body, new_body)) = bodies.get(ev.subject.as_str()) else {
+            // A signature that only changed by the renamed token is
+            // the same echo in the header.
+            let pair = match ev.kind.as_str() {
+                "body-changed" => bodies.get(ev.subject.as_str()),
+                "signature-changed" => signatures.get(ev.subject.as_str()),
+                _ => return true,
+            };
+            let Some((old_body, new_body)) = pair else {
                 return true;
             };
             let renamed: Vec<String> = token_seq(old_body)
@@ -703,16 +865,28 @@ fn compare(old_items: Vec<Item>, new_items: Vec<Item>) -> Vec<SemEvent> {
         });
     }
 
-    // Stable order for the timeline: file order of the old items first,
-    // then additions in file order. (Events were collected in that order
-    // except renames, which sit where the removed item sat.)
+    // File order for the timeline: an event sits where its item sat
+    // in the old file, additions where they sit in the new one,
+    // after the old items. Collection order (signature, moves,
+    // renames, removals, additions) is not file order and no longer
+    // leaks into the output.
+    let position = |ev: &SemEvent| -> usize {
+        if let Some(i) = old_items.iter().position(|item| item.name == ev.subject) {
+            return i;
+        }
+        if let Some(j) = new_items.iter().position(|item| item.name == ev.subject) {
+            return old_items.len() + j;
+        }
+        usize::MAX
+    };
+    events.sort_by_key(|ev| position(ev));
     events
 }
 
-// Compares two versions of one file. Returns an empty list when the file
-// is not a supported language, is too large, or fails to parse; the
-// caller then falls back to the line diff, which is the honest answer
-// for a file this engine cannot read.
+// Compares two versions of one file. Returns an empty list when the
+// file is not a supported language or is too large; the caller then
+// falls back to the line diff. A parse error on either side limits
+// the report to matched-pair changes (see extract).
 pub fn analyze(path: &str, old: &[u8], new: &[u8]) -> Vec<SemEvent> {
     let lang = match language_for(path) {
         Some(l) => l,
@@ -721,15 +895,15 @@ pub fn analyze(path: &str, old: &[u8], new: &[u8]) -> Vec<SemEvent> {
     if old.len() > MAX_TEXT_BYTES || new.len() > MAX_TEXT_BYTES {
         return Vec::new();
     }
-    let old_items = match extract(lang, old) {
-        Some(items) => items,
+    let (old_items, old_error) = match extract(lang, old) {
+        Some(pair) => pair,
         None => return Vec::new(),
     };
-    let new_items = match extract(lang, new) {
-        Some(items) => items,
+    let (new_items, new_error) = match extract(lang, new) {
+        Some(pair) => pair,
         None => return Vec::new(),
     };
-    compare(old_items, new_items)
+    compare(old_items, new_items, !old_error && !new_error)
 }
 
 // A function lifted out of its file: name, normalised signature and body.
@@ -740,6 +914,7 @@ pub struct LooseFn {
     pub name: String,
     pub signature: String,
     pub body: String,
+    pub lang: Lang,
 }
 
 // Every function in a file, in file order. Empty for unsupported
@@ -753,24 +928,28 @@ pub fn functions_in(path: &str, source: &[u8]) -> Vec<LooseFn> {
         return Vec::new();
     }
     match extract(lang, source) {
-        Some(items) => items
+        Some((items, _)) => items
             .into_iter()
             .filter(|i| i.kind == ItemKind::Function)
             .map(|i| LooseFn {
                 name: i.name,
                 signature: i.signature,
                 body: i.body,
+                lang,
             })
             .collect(),
         None => Vec::new(),
     }
 }
 
-// Would the rename matcher pair these two up? Returns the confidence if
+// Would the rename matcher pair these two up? Returns the similarity if
 // so. Cross-file moves use exactly the rename thresholds: a function
 // that moved house is a rename whose name stayed and whose file changed,
 // and it can survive a light edit on the way for the same reason.
 pub fn rename_match(a: &LooseFn, b: &LooseFn) -> Option<f64> {
+    if a.lang.family() != b.lang.family() {
+        return None;
+    }
     let ia = make_item(
         ItemKind::Function,
         a.name.clone(),
@@ -786,11 +965,8 @@ pub fn rename_match(a: &LooseFn, b: &LooseFn) -> Option<f64> {
         0,
     );
     let (score, body, shape) = rename_score(&ia, &ib);
-    if score >= RENAME_SCORE && (body >= RENAME_BODY_MIN || shape >= RENAME_SHAPE_MIN) {
-        Some((score * 100.0).round() / 100.0)
-    } else {
-        None
-    }
+    rename_plausible(&ia, &ib, score, body, shape)
+        .map(|score| (score * 100.0).round() / 100.0)
 }
 
 #[cfg(test)]
@@ -801,6 +977,7 @@ mod tests {
         let path = match lang {
             Lang::Rust => "a.rs",
             Lang::TypeScript => "a.ts",
+            Lang::Tsx => "a.tsx",
             Lang::JavaScript => "a.js",
             Lang::Python => "a.py",
         };
@@ -895,11 +1072,57 @@ mod tests {
     }
 
     #[test]
-    fn unparseable_falls_back_to_nothing() {
+    fn unparseable_side_makes_no_add_or_remove_claims() {
+        // The old side does not parse, so the engine cannot know
+        // whether `broken` is new. It says nothing rather than
+        // claiming an addition.
         let old = "fn broken( {\n";
         let new = "fn broken() {}\n";
         let evs = events_for(Lang::Rust, old, new);
-        assert!(evs.is_empty());
+        assert!(evs.is_empty(), "{evs:?}");
+    }
+
+    #[test]
+    fn empty_functions_do_not_rename_into_each_other() {
+        let evs = events_for(Lang::Rust, "fn a() {}\n", "fn b() {}\n");
+        assert!(evs.iter().any(|e| e.kind == "function-removed"), "{evs:?}");
+        assert!(evs.iter().any(|e| e.kind == "function-added"), "{evs:?}");
+        assert!(!evs.iter().any(|e| e.kind == "function-renamed"), "{evs:?}");
+        let evs = events_for(
+            Lang::Python,
+            "def a():\n    pass\n",
+            "def b():\n    pass\n",
+        );
+        assert!(!evs.iter().any(|e| e.kind == "function-renamed"), "{evs:?}");
+    }
+
+    #[test]
+    fn cross_language_lookalikes_do_not_pair_as_moves() {
+        let py = functions_in(
+            "a.py",
+            b"def tally(items):\n    total = 0\n    for item in items:\n        total += item.price\n    return total\n",
+        );
+        let rs = functions_in(
+            "a.rs",
+            b"fn tally(items: &[Item]) -> i64 { let mut total = 0; for item in items { total += item.price; } total }\n",
+        );
+        assert_eq!(py.len(), 1);
+        assert_eq!(rs.len(), 1);
+        assert!(rename_match(&py[0], &rs[0]).is_none());
+    }
+
+    #[test]
+    fn tsx_jsx_parses_and_extension_case_is_ignored() {
+        let old = "export function App() { return <div className=\"x\">hello world</div>; }\n";
+        let new = "export function Root() { return <div className=\"x\">hello world</div>; }\n";
+        let evs = analyze("App.TSX", old.as_bytes(), new.as_bytes());
+        assert!(
+            evs.iter().any(|e| e.kind == "function-renamed"),
+            "{evs:?}"
+        );
+        assert_eq!(language_for("notes.RS"), Some(Lang::Rust));
+        assert_eq!(language_for("rs"), None);
+        assert_eq!(language_for("archive.tar.gz"), None);
     }
 
     #[test]

@@ -4,22 +4,70 @@ on:
   push:
     tags: ["v*"]
   # Tags created through the API do not always fire the push trigger;
-  # a manual dispatch is the fallback. Dispatching from main with a
-  # tag name rebuilds that release with the current workflow, which
-  # a rerun of an old run cannot do.
+  # a manual dispatch is the fallback. The tag must already exist:
+  # every job checks out that tag, so the binaries are always built
+  # from the tagged source, never from the dispatched branch.
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag to publish, for example v2.1.0"
-        required: false
-        default: ""
+        description: "Existing release tag to publish, for example v2.1.1"
+        required: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag_name || github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  # Fail before building anything if the tag does not match the
+  # version in Cargo.toml at that tag. A release whose tag, notes
+  # and binaries disagree must never publish.
+  verify:
+    name: verify tag matches Cargo version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+      - name: Check tag against Cargo.toml
+        id: check
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag_name || github.ref_name }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Tag: $TAG, Cargo.toml version: $version"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match Cargo.toml version $version (expected v$version). Refusing to publish."
+            exit 1
+          fi
+
+  # Test gate: no publish job runs unless the test suite and the
+  # semantic eval pass on the tagged source. CI does not run on
+  # tags, so the release workflow checks for itself.
+  test:
+    name: test and eval gate
+    needs: [verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run the test suite
+        run: cargo test --locked
+      - name: Run the semantic eval
+        if: always()
+        run: cargo run --release --locked --bin eval
+
   build:
     name: build (${{ matrix.asset }})
+    needs: [verify]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -35,11 +83,13 @@ jobs:
             bin: undoscope.exe
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --bin undoscope --target ${{ matrix.target }}
       - name: Stage the binary
         shell: bash
         run: cp target/${{ matrix.target }}/release/${{ matrix.bin }} ${{ matrix.asset }}
@@ -55,16 +105,19 @@ jobs:
   # share a single runner instead of asking the queue for two.
   build-macos:
     name: build (macOS, both architectures)
+    needs: [verify]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - name: Build arm64
-        run: cargo build --release --locked --target aarch64-apple-darwin
+        run: cargo build --release --locked --bin undoscope --target aarch64-apple-darwin
       - name: Build x86_64
-        run: cargo build --release --locked --target x86_64-apple-darwin
+        run: cargo build --release --locked --bin undoscope --target x86_64-apple-darwin
       - name: Stage the binaries
         run: |
           cp target/aarch64-apple-darwin/release/undoscope undoscope-macos-arm64
@@ -78,23 +131,62 @@ jobs:
           name: undoscope-macos-x86_64
           path: undoscope-macos-x86_64
 
-  # Publish Linux and Windows as soon as they succeed. This job
-  # does not wait on the macOS build at all, so a macOS job stuck
-  # in the runner queue, cancelled or failed cannot block finished
-  # binaries. The macOS downloads are added by the job below when
-  # that build succeeds.
+  # One publish job for all four binaries, so SHA256SUMS covers the
+  # whole release and the licence files ride along. This waits for
+  # the macOS build; a stuck macOS queue delays the release instead
+  # of publishing a partial one with mismatched checksums.
   release:
     name: publish the release
-    needs: [build]
+    needs: [verify, test, build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
-          pattern: undoscope-{linux,windows}*
+          pattern: undoscope-*
           path: dist
           merge-multiple: true
+      - name: Stage licence, notices and checksums
+        shell: bash
+        run: |
+          cp LICENSE dist/LICENSE
+          cargo metadata --locked --format-version 1 > /tmp/metadata.json
+          python3 - <<'PY'
+          import json
+          with open("/tmp/metadata.json") as f:
+              meta = json.load(f)
+          resolved = {node["id"] for node in meta["resolve"]["nodes"]}
+          rows = []
+          for pkg in meta["packages"]:
+              if pkg["id"] not in resolved or pkg["name"] == "undoscope":
+                  continue
+              rows.append((pkg["name"], pkg["version"], pkg.get("license") or "see crate"))
+          lines = [
+              "Third-party crates compiled into the UndoScope binary.",
+              "Generated from cargo metadata at release time; the full",
+              "licence text for each crate ships in its source package.",
+              "rusqlite bundles SQLite, which is in the public domain.",
+              "",
+          ]
+          for name, version, licence in sorted(rows):
+              lines.append(f"{name} {version} - {licence}")
+          with open("dist/THIRD-PARTY-NOTICES.txt", "w") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+          cd dist
+          sha256sum undoscope-linux-x86_64 undoscope-windows-x86_64.exe \
+            undoscope-macos-arm64 undoscope-macos-x86_64 \
+            LICENSE THIRD-PARTY-NOTICES.txt > SHA256SUMS
+          ls -l
+          cat SHA256SUMS
+      # Notes come from docs/releases/<tag>.md when that file exists
+      # at the tag; otherwise a plain generated note with no feature
+      # claims, so notes can never describe a different release.
       # Upload with the gh CLI. Updating an existing release through
       # action-gh-release failed with "Resource not accessible by
       # integration" when the release was created outside Actions,
@@ -103,22 +195,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.tag_name || github.ref_name }}
+          TAG: ${{ needs.verify.outputs.tag }}
         shell: bash
         run: |
-          cat > notes.md <<EOF
+          if [ -f "docs/releases/$TAG.md" ]; then
+            cp "docs/releases/$TAG.md" notes.md
+          else
+            cat > notes.md <<EOF
           UndoScope $TAG: local file history that names what changed.
 
-          The web UI now fits phone, tablet and desktop widths:
-          navigation wraps instead of clipping, buttons and fields
-          have full touch height, fields use a size that stops
-          phones zooming on focus, and tables stay inside the
-          screen on narrow phones.
-
-          Downloads are attached below. They are unsigned; on
-          macOS, right-click and choose Open the first time. Or
-          build from source with \`cargo build --release\`.
+          Downloads are attached below, with SHA256SUMS to verify
+          them against, plus LICENSE and THIRD-PARTY-NOTICES.txt.
+          The binaries are unsigned; on macOS, right-click and
+          choose Open the first time, and Windows may show its
+          SmartScreen prompt. Or build from source:
+          \`cargo build --release --locked --bin undoscope\`.
+          The README at this tag describes this version.
           EOF
+          fi
           ls -l dist
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
@@ -127,38 +221,4 @@ jobs:
           else
             gh release create "$TAG" dist/* \
               --title "UndoScope $TAG" --notes-file notes.md
-          fi
-
-  release-macos:
-    name: add macOS downloads
-    needs: [build-macos]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: undoscope-macos*
-          path: dist
-          merge-multiple: true
-      - name: Upload macOS downloads
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.tag_name || github.ref_name }}
-        shell: bash
-        run: |
-          ls -l dist
-          # The main publish job normally creates the release first.
-          # If macOS finished first, wait briefly for it, then create
-          # the release here so the downloads still land.
-          for i in $(seq 1 30); do
-            gh release view "$TAG" >/dev/null 2>&1 && break
-            sleep 10
-          done
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* --title "UndoScope $TAG" \
-              --notes "UndoScope $TAG: local file history that names what changed. Downloads are attached below."
           fi

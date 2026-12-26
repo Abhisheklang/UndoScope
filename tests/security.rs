@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use undoscope::capture::{capture_path, restore_version, rewind_folder, Outcome};
 use undoscope::store::{now_millis, Store};
-use undoscope::web::{serve, StoreSpot};
+use undoscope::web::{serve_with_token, StoreSpot};
+
+const TOKEN: &str = "test-token-0123456789abcdef0123456789";
 
 fn tmpdir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("undoscope-sec-{tag}-{}", std::process::id()));
@@ -57,7 +59,7 @@ fn start_server(tag: &str, port: u16) -> (PathBuf, PathBuf) {
         label: root.display().to_string(),
     };
     std::thread::spawn(move || {
-        let _ = serve(vec![spot], port);
+        let _ = serve_with_token(vec![spot], port, Some(TOKEN.to_string()));
     });
     for _ in 0..100 {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -69,6 +71,14 @@ fn start_server(tag: &str, port: u16) -> (PathBuf, PathBuf) {
 }
 
 fn http(port: u16, raw: &str) -> String {
+    // Act as the browser that opened the printed link: carry the
+    // run-token cookie on every request.
+    let raw = match raw.split_once("\r\n\r\n") {
+        Some((head, body)) if !head.contains("Cookie:") => format!(
+            "{head}\r\nCookie: undoscope_token_{port}={TOKEN}\r\n\r\n{body}"
+        ),
+        _ => raw.to_string(),
+    };
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     s.write_all(raw.as_bytes()).unwrap();
@@ -98,12 +108,17 @@ fn the_web_ui_ignores_posts_from_other_origins() {
         !store.is_paused(),
         "a cross-site form post paused capture"
     );
-    // The page's own posts carry a loopback Origin and must still work.
+    // The page's own posts carry its exact Origin and the form
+    // token, and must still work. The answer is a 303 back to a GET.
+    let body = format!("to=1&_t={TOKEN}");
     let own = http(
         18101,
-        "POST /pause HTTP/1.1\r\nHost: 127.0.0.1:18101\r\nOrigin: http://127.0.0.1:18101\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 4\r\n\r\nto=1",
+        &format!(
+            "POST /pause HTTP/1.1\r\nHost: 127.0.0.1:18101\r\nOrigin: http://127.0.0.1:18101\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
     );
-    assert!(own.contains("200"), "the UI's own post was refused: {own:.80}");
+    assert!(own.contains("303"), "the UI's own post was refused: {own:.80}");
     assert!(store.is_paused());
 }
 
@@ -408,8 +423,16 @@ fn a_crafted_v1_blob_hash_cannot_panic_the_migration() {
         conn.execute("INSERT INTO blobs(hash, size) VALUES ('x', 3)", [])
             .unwrap();
     }
+    // Migration must stop and keep the old layout rather than drop
+    // the blobs table over a row it cannot verify. No panic, and
+    // the data that was there is still there.
     let opened = Store::open(&store_dir, false);
-    assert!(opened.is_ok(), "a damaged blob row should not stop the open");
+    assert!(opened.is_err(), "a damaged blob row should stop migration");
+    let conn = rusqlite::Connection::open(store_dir.join("index.db")).unwrap();
+    let kept: i64 = conn
+        .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1, "the old layout was kept");
 }
 
 #[test]

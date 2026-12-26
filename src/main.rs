@@ -21,40 +21,63 @@ usage:
   undoscope restore <path> --version <id> [--dry-run] [--store <dir>]
   undoscope show <path> --version <id> [--store <dir>]
   undoscope diff <path> --from <id> --to <id> [--store <dir>]
-  undoscope rewind --at <time-or-moment> [--store <dir>]
+  undoscope rewind --at <time-or-moment> [--dry-run] [--yes] [--store <dir>]
   undoscope moment <name> [--store <dir>]
   undoscope moments [--store <dir>]
   undoscope pin <path> [--store <dir>]
   undoscope unpin <path> [--store <dir>]
-  undoscope prune [--older-than-days <n>] [--max-mb <n>] [--store <dir>]
+  undoscope prune [--older-than-days <n>] [--max-mb <n>] [--dry-run] [--store <dir>]
   undoscope verify [--store <dir>]
   undoscope stats [--store <dir>]
+  undoscope --version
 
 serve opens the web UI on http://127.0.0.1:<port> (default 7878),
 localhost only. machine watches every folder listed in the config
-file (one folder per line, # starts a comment) in one process, each
-with its own store, and serves the web UI across all of them, with a
-switcher at the top of every page. --encrypt on watch or machine
-creates passphrase-protected stores: chunk contents are encrypted at
-rest, the index is not. The passphrase is read from the
-UNDOSCOPE_PASSPHRASE environment variable when it is set, and
-prompted for otherwise; opening an encrypted store asks the same
-way. On Linux and macOS the prompt does not echo the typed
-passphrase. rewind takes a unix time in milliseconds, a UTC time like
+file (one folder per line, # starts a comment, ~/ expands to your
+home folder, relative paths resolve against the config file's
+folder) in one process, each with its own store, and serves the web
+UI across all of them. --encrypt on watch or machine creates
+passphrase-protected stores: chunk contents are encrypted at rest,
+the index is not, so paths, times, sizes and event subjects stay
+readable in index.db. Encryption is chosen when a store is created;
+an existing plain store cannot be converted, there is no passphrase
+change, and a lost passphrase means the contents are unrecoverable.
+The passphrase is read from the UNDOSCOPE_PASSPHRASE environment
+variable when it is set, and prompted for otherwise, twice when a
+store is being created. An empty passphrase is refused. The prompt
+does not echo on Linux, macOS or Windows terminals.
+
+Files over 64 MB are not captured by default; the timeline records
+a too-large marker naming the size instead. UNDOSCOPE_MAX_FILE_MB
+changes the limit, and 0 removes it. Symlinks are recorded as
+symlinks and never followed. Pausing capture in the web UI stops
+recording, and changes made while paused are not captured on
+resume. Restore and rewind put back file contents and permission
+bits; ownership, extended attributes and modification times are
+not recorded. A rewind leaves unrecorded and ignored files and
+empty folders in place.
+
+rewind takes a unix time in milliseconds, a UTC time like
 2026-11-30T14:25, or the name of a moment: moment <name> labels the
 current time, moments lists the labels, and rewind --at <name>
-goes back to one. restore --dry-run shows what a restore would
-change and writes nothing. diff compares any two versions of a
-file, in the order they happened. pin protects a file's whole
+goes back to one. rewind --dry-run and prune --dry-run report what
+would happen and change nothing. A rewind that would remove every
+recorded file needs --yes. restore --dry-run shows what a restore
+would change and writes nothing. diff compares any two versions of
+a file, in the order they happened. pin protects a file's whole
 history from prune; unpin lifts the protection. prune removes old
 versions by age, by store size, or both; the latest version of a
 file is always kept, and a pinned file keeps every version.
-verify re-reads every chunk in the store and checks the index
-against it, and fails if anything does not check out. search
-finds versions whose content contains the text, and events
-whose subject or detail mentions it; --kind lists events of one kind
-(function-renamed, heading-renamed, paragraph-edited, and the rest),
-with or without a text.
+verify re-reads every chunk in the store, checks the index against
+the chunk files it knows, and reports chunk files on disk that the
+index does not know. search finds versions whose content contains
+the text, and events whose subject or detail mentions it; --kind
+lists events of one kind (function-renamed, heading-renamed,
+paragraph-edited, and the rest), with or without a text. --limit
+caps the total results printed. Binary and oversized contents are
+skipped by content search and counted in its output. Detected
+events carry a similarity score between the two versions, not a
+calibrated probability.
 
 Paths are taken relative to the watched folder unless absolute.
 Times are UTC.";
@@ -72,10 +95,42 @@ struct Args {
     at: Option<String>,
     older_than_days: Option<i64>,
     max_mb: Option<i64>,
+    yes: bool,
     positional: Vec<String>,
 }
 
-fn parse_args(rest: &[String]) -> Result<Args, String> {
+// Which options each command actually honours. An option a command
+// does not use is rejected, never silently ignored: prune --dry-run
+// and rewind --dry-run used to run for real, which is a footgun
+// pointed at the two irreversible commands.
+fn allowed_options(cmd: &str) -> &'static [&'static str] {
+    match cmd {
+        "watch" => &["--store", "--encrypt"],
+        "machine" => &["--port", "--encrypt"],
+        "serve" => &["--store", "--port"],
+        "timeline" => &["--store", "--limit"],
+        "search" => &["--kind", "--store", "--limit"],
+        "restore" => &["--version", "--dry-run", "--store"],
+        "show" => &["--version", "--store"],
+        "diff" => &["--from", "--to", "--store"],
+        "rewind" => &["--at", "--dry-run", "--yes", "--store"],
+        "moment" | "moments" | "pin" | "unpin" | "verify" | "stats" => &["--store"],
+        "prune" => &["--older-than-days", "--max-mb", "--dry-run", "--store"],
+        _ => &[],
+    }
+}
+
+// How many positional arguments each command takes: (min, max).
+fn positional_range(cmd: &str) -> (usize, usize) {
+    match cmd {
+        "watch" | "machine" | "restore" | "show" | "diff" | "pin" | "unpin" => (1, 1),
+        "timeline" | "search" => (0, 1),
+        "moment" => (1, usize::MAX),
+        _ => (0, 0),
+    }
+}
+
+fn parse_args(cmd: &str, rest: &[String]) -> Result<Args, String> {
     let mut args = Args {
         store: None,
         encrypt: false,
@@ -89,11 +144,29 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
         at: None,
         older_than_days: None,
         max_mb: None,
+        yes: false,
         positional: Vec::new(),
     };
+    let allowed = allowed_options(cmd);
+    let mut seen: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
+        let opt = rest[i].as_str();
+        if opt.starts_with("--") {
+            if !allowed.contains(&opt) {
+                return Err(format!(
+                    "option '{opt}' does not apply to {cmd}; it would have been ignored, so it is refused instead"
+                ));
+            }
+            if seen.contains(&opt) {
+                return Err(format!("option '{opt}' was given more than once"));
+            }
+            seen.push(opt);
+        }
         match rest[i].as_str() {
+            "--yes" => {
+                args.yes = true;
+            }
             "--encrypt" => {
                 args.encrypt = true;
             }
@@ -198,6 +271,16 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
     if args.max_mb.is_some_and(|m| m < 0) {
         return Err("--max-mb needs a size in MB, 0 or more".to_string());
     }
+    let (min, max) = positional_range(cmd);
+    if args.positional.len() < min {
+        return Err(format!("{cmd} needs an argument; see usage"));
+    }
+    if args.positional.len() > max {
+        return Err(format!(
+            "{cmd} takes at most {max} argument(s) here, got {}; extra arguments are refused instead of ignored (quote a search text with spaces)",
+            args.positional.len()
+        ));
+    }
     Ok(args)
 }
 
@@ -208,9 +291,37 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
 // screen; a piped stdin is read as a plain line, as before.
 fn passphrase() -> io::Result<String> {
     if let Ok(p) = env::var("UNDOSCOPE_PASSPHRASE") {
+        if p.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "UNDOSCOPE_PASSPHRASE is set but empty; an empty passphrase does not protect a store",
+            ));
+        }
         return Ok(p);
     }
-    eprint!("passphrase for the encrypted store: ");
+    prompt_passphrase("passphrase for the encrypted store: ")
+}
+
+// A new store's passphrase is asked twice. A typo at creation is
+// unrecoverable, because there is no reset: the store is keyed by
+// whatever was typed.
+fn passphrase_new() -> io::Result<String> {
+    if env::var_os("UNDOSCOPE_PASSPHRASE").is_some() {
+        return passphrase();
+    }
+    let first = prompt_passphrase("choose a passphrase for the new encrypted store: ")?;
+    let second = prompt_passphrase("type it again to confirm: ")?;
+    if first != second {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the passphrases did not match; no store was created",
+        ));
+    }
+    Ok(first)
+}
+
+fn prompt_passphrase(prompt: &str) -> io::Result<String> {
+    eprint!("{prompt}");
     io::stderr().flush()?;
     let mut line = String::new();
     let echo_off = echo::disable();
@@ -220,8 +331,21 @@ fn passphrase() -> io::Result<String> {
         // The Enter that ended the line was not echoed either.
         eprintln!();
     }
-    read?;
-    Ok(line.trim_end_matches(['\n', '\r']).to_string())
+    let read = read?;
+    if read == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no passphrase was given (end of input); an empty passphrase does not protect a store",
+        ));
+    }
+    let passphrase = line.trim_end_matches(['\n', '\r']).to_string();
+    if passphrase.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "an empty passphrase does not protect a store; choose a passphrase",
+        ));
+    }
+    Ok(passphrase)
 }
 
 // Turning terminal echo off without a new dependency: tcgetattr and
@@ -271,6 +395,29 @@ mod echo {
             }
         }
 
+        // Ctrl-C during the prompt must not leave the terminal
+        // with echo off. The handler restores the saved settings
+        // with async-signal-safe calls only, then exits as an
+        // interrupted process should.
+        static mut RAW_SAVED: [u64; 32] = [0; 32];
+        static HAS_RAW: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+
+        extern "C" {
+            fn signal(signum: i32, handler: usize) -> usize;
+            fn _exit(status: i32) -> !;
+        }
+
+        extern "C" fn on_sigint(_signum: i32) {
+            if HAS_RAW.load(std::sync::atomic::Ordering::SeqCst) {
+                unsafe {
+                    let buf = std::ptr::addr_of!(RAW_SAVED);
+                    tcsetattr(STDIN, TCSANOW, buf as *const u64);
+                }
+            }
+            unsafe { _exit(130) }
+        }
+
         pub fn disable() -> bool {
             if !std::io::stdin().is_terminal() {
                 return false;
@@ -284,6 +431,13 @@ mod echo {
                 Err(_) => return false,
             };
             *saved = Some(buf);
+            unsafe {
+                std::ptr::addr_of_mut!(RAW_SAVED).write(buf);
+            }
+            HAS_RAW.store(true, std::sync::atomic::Ordering::SeqCst);
+            unsafe {
+                signal(2, on_sigint as *const () as usize);
+            }
             clear_echo(&mut buf);
             if unsafe { tcsetattr(STDIN, TCSANOW, buf.as_ptr()) } != 0 {
                 *saved = None;
@@ -293,6 +447,7 @@ mod echo {
         }
 
         pub fn restore() {
+            HAS_RAW.store(false, std::sync::atomic::Ordering::SeqCst);
             if let Ok(mut saved) = SAVED.lock() {
                 if let Some(buf) = saved.take() {
                     unsafe { tcsetattr(STDIN, TCSANOW, buf.as_ptr()) };
@@ -304,25 +459,96 @@ mod echo {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub use imp::{disable, restore};
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    mod win {
+        use std::io::IsTerminal;
+        use std::sync::Mutex;
+
+        type Handle = *mut std::ffi::c_void;
+        extern "system" {
+            fn GetStdHandle(which: i32) -> Handle;
+            fn GetConsoleMode(handle: Handle, mode: *mut u32) -> i32;
+            fn SetConsoleMode(handle: Handle, mode: u32) -> i32;
+        }
+        const STD_INPUT_HANDLE: i32 = -10;
+        const ENABLE_ECHO_INPUT: u32 = 0x0004;
+        static SAVED: Mutex<Option<u32>> = Mutex::new(None);
+
+        pub fn disable() -> bool {
+            if !std::io::stdin().is_terminal() {
+                return false;
+            }
+            unsafe {
+                let handle = GetStdHandle(STD_INPUT_HANDLE);
+                if handle.is_null() {
+                    return false;
+                }
+                let mut mode = 0u32;
+                if GetConsoleMode(handle, &mut mode) == 0 {
+                    return false;
+                }
+                if let Ok(mut saved) = SAVED.lock() {
+                    *saved = Some(mode);
+                }
+                SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) != 0
+            }
+        }
+
+        pub fn restore() {
+            if let Ok(mut saved) = SAVED.lock() {
+                if let Some(mode) = saved.take() {
+                    unsafe {
+                        let handle = GetStdHandle(STD_INPUT_HANDLE);
+                        if !handle.is_null() {
+                            SetConsoleMode(handle, mode);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub use win::{disable, restore};
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub fn disable() -> bool {
         false
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub fn restore() {}
 }
 
 // Every command opens its store through here, so the encryption
 // behaviour is the same everywhere: --encrypt creates a protected
-// store, and a store that is already protected asks for its
-// passphrase instead of failing with a format error.
+// store (asking twice), and a store that is already protected asks
+// for its passphrase instead of failing with a format error.
+// Read-only commands open read-only: they create nothing, migrate
+// nothing, and write nothing.
 fn open_store(dir: &Path, create: bool, encrypt: bool) -> io::Result<Store> {
+    open_store_mode(dir, create, encrypt, false)
+}
+
+fn open_store_readonly(dir: &Path) -> io::Result<Store> {
+    open_store_mode(dir, false, false, true)
+}
+
+fn open_store_mode(dir: &Path, create: bool, encrypt: bool, read_only: bool) -> io::Result<Store> {
     if encrypt {
-        return Store::open_encrypted(dir, true, &passphrase()?);
+        if Store::exists(dir) {
+            return Store::open_encrypted(dir, true, &passphrase()?);
+        }
+        return Store::open_encrypted(dir, true, &passphrase_new()?);
     }
     if Store::is_encrypted(dir) {
+        if read_only {
+            return Store::open_encrypted_readonly(dir, &passphrase()?);
+        }
         return Store::open_encrypted(dir, create, &passphrase()?);
+    }
+    if read_only {
+        return Store::open_readonly(dir);
     }
     Store::open(dir, create)
 }
@@ -334,18 +560,58 @@ fn store_arg(args: &Args) -> Result<PathBuf, String> {
         .ok_or_else(|| "pass --store <dir> (or set UNDOSCOPE_STORE)".to_string())
 }
 
-// A path argument becomes the stored relative path: absolute paths are
-// stripped against the root, relative ones are taken as root-relative.
+// Text on its way to the terminal. File names, snippets, event
+// subjects, and diff lines are data someone else may have planted;
+// control characters in them must not forge output lines or drive
+// the terminal. `show` is the one command that prints raw content,
+// because that is its job.
+fn clean(text: &str) -> String {
+    watch::printable(text)
+}
+
+// A path argument becomes the stored relative path. Ordinary
+// spellings all name the same file: ./src/a.rs, src//a.rs,
+// src/sub/../a.rs, and an absolute path through a symlinked root
+// are normalised before lookup instead of failing with a message
+// saying the version belongs to a different file.
 fn rel_of(store: &Store, given: &str) -> String {
     let p = Path::new(given);
     if p.is_absolute() {
         if let Ok(root) = store.root() {
-            if let Ok(rel) = p.strip_prefix(&root) {
-                return rel.to_string_lossy().replace('\\', "/");
+            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+            let canonical_given = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            for (candidate, base) in [(canonical_given.as_path(), canonical_root.as_path()), (p, root.as_path())] {
+                if let Ok(rel) = candidate.strip_prefix(base) {
+                    if let Some(text) = rel.to_str() {
+                        return normalize_rel(text);
+                    }
+                }
             }
         }
     }
-    given.replace('\\', "/")
+    normalize_rel(given)
+}
+
+fn normalize_rel(given: &str) -> String {
+    #[cfg(windows)]
+    let unified = given.replace('\\', "/");
+    #[cfg(not(windows))]
+    let unified = given.to_string();
+    let mut parts: Vec<&str> = Vec::new();
+    for part in unified.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().map(|p| *p != "..").unwrap_or(false) {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
 }
 
 fn cmd_watch(args: Args) -> io::Result<()> {
@@ -363,10 +629,10 @@ fn cmd_watch(args: Args) -> io::Result<()> {
     let canonical = root.canonicalize()?;
     let store_dir = match &args.store {
         Some(d) => d.clone(),
-        None => watch::default_store_for(&canonical),
+        None => watch::default_store_for(&canonical)?,
     };
     let mut store = open_store(&store_dir, true, args.encrypt)?;
-    watch::watch(&root, &mut store)
+    watch::watch(&canonical, &mut store)
 }
 
 fn cmd_machine(args: Args) -> io::Result<()> {
@@ -374,26 +640,58 @@ fn cmd_machine(args: Args) -> io::Result<()> {
         io::Error::new(io::ErrorKind::InvalidInput, "machine needs a config file")
     })?;
     let roots = undoscope::machine::read_config(Path::new(config))?;
-    let mut spots = Vec::new();
+    // Validate and dedupe every root before opening or spawning
+    // anything: the same folder listed twice, or through a symlink
+    // or .., used to spawn two watchers racing on one store, and a
+    // bad root late in the list aborted after earlier threads had
+    // already started.
+    let mut canonical_roots: Vec<PathBuf> = Vec::new();
     for root in &roots {
         if !root.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("{} is not a folder", root.display()),
+                format!("{} is not a folder", clean(&root.display().to_string())),
             ));
         }
         let canonical = root.canonicalize()?;
-        let store_dir = watch::default_store_for(&canonical);
-        let mut store = open_store(&store_dir, true, args.encrypt)?;
+        if canonical_roots.contains(&canonical) {
+            eprintln!(
+                "undoscope: {} is listed more than once; watching it once",
+                clean(&canonical.display().to_string())
+            );
+            continue;
+        }
+        canonical_roots.push(canonical);
+    }
+    let mut spots = Vec::new();
+    let mut watchers: Vec<(PathBuf, Store)> = Vec::new();
+    for canonical in &canonical_roots {
+        let store_dir = watch::default_store_for(canonical)?;
+        if spots
+            .iter()
+            .any(|spot: &undoscope::web::StoreSpot| spot.dir == store_dir)
+        {
+            continue;
+        }
+        let store = open_store(&store_dir, true, args.encrypt)?;
         spots.push(undoscope::web::StoreSpot {
             dir: store_dir,
             key: store.key(),
             label: canonical.display().to_string(),
         });
-        let thread_root = canonical.clone();
+        watchers.push((canonical.clone(), store));
+    }
+    for (thread_root, mut store) in watchers {
         std::thread::spawn(move || {
             if let Err(e) = watch::watch(&thread_root, &mut store) {
-                eprintln!("undoscope: watching {} failed: {e}", thread_root.display());
+                // A dead watcher serving a stale store in the UI is
+                // worse than no process: say so and exit, rather
+                // than looking healthy while recording nothing.
+                eprintln!(
+                    "undoscope: watching {} failed: {e}; exiting rather than serving a stale store",
+                    clean(&thread_root.display().to_string())
+                );
+                std::process::exit(1);
             }
         });
     }
@@ -402,11 +700,11 @@ fn cmd_machine(args: Args) -> io::Result<()> {
 
 fn cmd_timeline(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let store = open_store(&store_dir, false, false)?;
+    let store = open_store_readonly(&store_dir)?;
     let versions = match args.positional.first() {
         Some(given) => {
             let rel = rel_of(&store, given);
-            let own = store.versions_for(&rel)?;
+            let own = store.versions_for_limit(&rel, args.limit)?;
             if !own.is_empty() {
                 own
             } else {
@@ -419,7 +717,7 @@ fn cmd_timeline(args: Args) -> io::Result<()> {
         // Name the path when one was given: the bare message reads as
         // "the store is empty" when the path is simply wrong.
         match args.positional.first() {
-            Some(given) => println!("no versions recorded for {given}"),
+            Some(given) => println!("no versions recorded for {}", clean(given)),
             None => println!("no versions recorded"),
         }
         return Ok(());
@@ -441,10 +739,10 @@ fn cmd_timeline(args: Args) -> io::Result<()> {
             "#{:<5} {}  {:<9} {:<40} {:>9}  {}{}",
             v.id,
             fmt_ts(v.captured_at),
-            v.kind,
-            v.path,
+            clean(&v.kind),
+            clean(&v.path),
             human_bytes(v.size),
-            hash,
+            clean(hash),
             counts
         );
         // Semantic events explain the version in words. A file-created
@@ -455,7 +753,7 @@ fn cmd_timeline(args: Args) -> io::Result<()> {
             if ev.kind == "file-created" || ev.kind == "file-deleted" {
                 continue;
             }
-            println!("       {}", semantic::sentence(&ev));
+            println!("       {}", clean(&semantic::sentence(&ev)));
         }
     }
     Ok(())
@@ -463,7 +761,7 @@ fn cmd_timeline(args: Args) -> io::Result<()> {
 
 fn cmd_search(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let store = open_store(&store_dir, false, false)?;
+    let store = open_store_readonly(&store_dir)?;
     let text = args.positional.first().map(|s| s.as_str());
     if text.is_none() && args.kind.is_none() {
         return Err(io::Error::new(
@@ -471,14 +769,31 @@ fn cmd_search(args: Args) -> io::Result<()> {
             "search needs a text, a --kind, or both",
         ));
     }
+    if let Some(kind) = &args.kind {
+        let known = store.event_kinds()?;
+        if !semantic::EVENT_KINDS.contains(&kind.as_str()) && !known.contains(kind) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unknown event kind '{kind}'; kinds this store holds: {}",
+                    if known.is_empty() {
+                        "none yet".to_string()
+                    } else {
+                        known.join(", ")
+                    }
+                ),
+            ));
+        }
+    }
+    // --limit caps the total printed, not each section separately.
     let events = store.search_events(args.kind.as_deref(), text, args.limit)?;
+    let remaining = args.limit - events.len() as i64;
     let content = match text {
-        Some(t) => store.search_content(t, args.limit)?,
-        None => Vec::new(),
+        Some(t) if remaining > 0 => store.search_content_report(t, remaining)?,
+        _ => Default::default(),
     };
-    if events.is_empty() && content.is_empty() {
+    if events.is_empty() && content.hits.is_empty() {
         println!("no matches");
-        return Ok(());
     }
     if !events.is_empty() {
         println!("events:");
@@ -486,23 +801,33 @@ fn cmd_search(args: Args) -> io::Result<()> {
             println!(
                 "  {}  {:<40} #{:<5} {}",
                 fmt_ts(hit.captured_at),
-                hit.path,
+                clean(&hit.path),
                 hit.version_id,
-                semantic::sentence(&hit.event)
+                clean(&semantic::sentence(&hit.event))
             );
         }
     }
-    if !content.is_empty() {
+    if !content.hits.is_empty() {
         println!("content:");
-        for hit in &content {
+        for hit in &content.hits {
             println!(
                 "  {}  {:<40} #{:<5} {}",
                 fmt_ts(hit.captured_at),
-                hit.path,
+                clean(&hit.path),
                 hit.version_id,
-                hit.snippet
+                clean(&hit.snippet)
             );
         }
+    }
+    let skipped = content.skipped_binary + content.skipped_oversized + content.skipped_unreadable;
+    if skipped > 0 {
+        println!(
+            "content search skipped {skipped} content(s): {} binary, {} oversized, {} unreadable",
+            content.skipped_binary, content.skipped_oversized, content.skipped_unreadable
+        );
+    }
+    if remaining <= 0 && text.is_some() {
+        println!("the --limit was reached by events, so content was not searched; raise --limit to see both");
     }
     Ok(())
 }
@@ -516,9 +841,9 @@ fn print_diff(old: &[u8], new: &[u8]) {
         Some(lines) => {
             for line in lines {
                 match line {
-                    DiffLine::Added(t) => println!("+ {t}"),
-                    DiffLine::Removed(t) => println!("- {t}"),
-                    DiffLine::Context(t) => println!("  {t}"),
+                    DiffLine::Added(t) => println!("+ {}", clean(&t)),
+                    DiffLine::Removed(t) => println!("- {}", clean(&t)),
+                    DiffLine::Context(t) => println!("  {}", clean(&t)),
                     DiffLine::Fold => println!("  ..."),
                 }
             }
@@ -534,13 +859,17 @@ fn print_events(events: &[semantic::SemEvent]) {
         if ev.kind == "file-created" || ev.kind == "file-deleted" {
             continue;
         }
-        println!("  {}", semantic::sentence(ev));
+        println!("  {}", clean(&semantic::sentence(ev)));
     }
 }
 
 fn cmd_restore(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let mut store = open_store(&store_dir, false, false)?;
+    let mut store = if args.dry_run {
+        open_store_readonly(&store_dir)?
+    } else {
+        open_store(&store_dir, false, false)?
+    };
     let given = args
         .positional
         .first()
@@ -555,18 +884,24 @@ fn cmd_restore(args: Args) -> io::Result<()> {
     if target.path != rel {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("version {version_id} belongs to {}, not {rel}", target.path),
+            format!("version {version_id} belongs to {}, not {}", clean(&target.path), clean(&rel)),
         ));
     }
     if args.dry_run {
         let preview = capture::restore_preview(&store, version_id)?;
         println!(
             "restore preview: {} to version {} ({}, {})",
-            preview.version.path,
+            clean(&preview.version.path),
             preview.version.id,
-            preview.version.kind,
+            clean(&preview.version.kind),
             fmt_ts(preview.version.captured_at)
         );
+        if let Some(link) = &preview.current_symlink {
+            println!(
+                "the path is a symlink to {} now; restoring records the link as a snapshot, then replaces it",
+                clean(link)
+            );
+        }
         match (&preview.current, &preview.target) {
             (Some(cur), Some(tgt)) if cur == tgt => {
                 println!("the file already holds this version's content; nothing would change");
@@ -593,14 +928,14 @@ fn cmd_restore(args: Args) -> io::Result<()> {
         return Ok(());
     }
     let path = capture::restore_version(&mut store, version_id)?;
-    println!("restored {path} to version {version_id}");
-    println!("the state before this restore was captured as a snapshot version");
+    println!("restored {} to version {version_id}", clean(&path));
+    println!("the state before this restore was captured as a snapshot version, and the restored state is now the newest version");
     Ok(())
 }
 
 fn cmd_diff(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let store = open_store(&store_dir, false, false)?;
+    let store = open_store_readonly(&store_dir)?;
     let given = args
         .positional
         .first()
@@ -615,17 +950,25 @@ fn cmd_diff(args: Args) -> io::Result<()> {
     let cmp = capture::compare_versions(&store, &rel, from, to)?;
     println!(
         "{}: version {} ({}) to version {} ({})",
-        rel,
+        clean(&rel),
         cmp.from.id,
         fmt_ts(cmp.from.captured_at),
         cmp.to.id,
         fmt_ts(cmp.to.captured_at)
     );
     if cmp.old.is_none() {
-        println!("version {} records a deletion: the file did not exist then", cmp.from.id);
+        if cmp.from.kind == "too-large" {
+            println!("version {} was recorded as too large to capture: no content was stored", cmp.from.id);
+        } else {
+            println!("version {} records a deletion: the file did not exist then", cmp.from.id);
+        }
     }
     if cmp.new.is_none() {
-        println!("version {} records a deletion: the file did not exist then", cmp.to.id);
+        if cmp.to.kind == "too-large" {
+            println!("version {} was recorded as too large to capture: no content was stored", cmp.to.id);
+        } else {
+            println!("version {} records a deletion: the file did not exist then", cmp.to.id);
+        }
     }
     print_events(&cmp.events);
     print_diff(
@@ -637,7 +980,7 @@ fn cmd_diff(args: Args) -> io::Result<()> {
 
 fn cmd_show(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let store = open_store(&store_dir, false, false)?;
+    let store = open_store_readonly(&store_dir)?;
     // The path is part of the command, as it is for restore: without
     // this check a mistyped path printed another file's content with
     // no sign anything was wrong.
@@ -655,7 +998,13 @@ fn cmd_show(args: Args) -> io::Result<()> {
     if target.path != rel {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("version {version_id} belongs to {}, not {rel}", target.path),
+            format!("version {version_id} belongs to {}, not {}", clean(&target.path), clean(&rel)),
+        ));
+    }
+    if target.kind == "too-large" {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "that version was recorded as too large to capture, so there is no content to show",
         ));
     }
     match &target.hash {
@@ -699,26 +1048,34 @@ fn cmd_moment(args: Args) -> io::Result<()> {
     if !undoscope::store::valid_moment_name(name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "a moment name is words, digits, spaces, - _ or ., up to 64 characters, and not just a number",
+            "a moment name is words, digits, spaces, - _ or ., up to 64 characters, not just a number, and not a date",
         ));
     }
     let at = undoscope::store::now_millis();
-    store.add_moment(name, at)?;
-    println!("moment '{name}' recorded for {}", fmt_ts(at));
-    println!("rewind to it with: undoscope rewind --at \"{name}\"");
+    let replaced = store.add_moment(name, at)?;
+    if replaced {
+        println!(
+            "moment '{}' already existed; it now points at {} instead of its old time",
+            clean(name),
+            fmt_ts(at)
+        );
+    } else {
+        println!("moment '{}' recorded for {}", clean(name), fmt_ts(at));
+    }
+    println!("rewind to it with: undoscope rewind --at \"{}\"", clean(name));
     Ok(())
 }
 
 fn cmd_moments(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let store = open_store(&store_dir, false, false)?;
+    let store = open_store_readonly(&store_dir)?;
     let moments = store.moments()?;
     if moments.is_empty() {
         println!("no moments recorded");
         return Ok(());
     }
     for (name, at) in moments {
-        println!("{:<24} {}", name, fmt_ts(at));
+        println!("{:<24} {}", clean(&name), fmt_ts(at));
     }
     Ok(())
 }
@@ -736,21 +1093,21 @@ fn cmd_pin(args: Args, pinned: bool) -> io::Result<()> {
     if store.latest_version(&rel)?.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("no recorded file at {rel}"),
+            format!("no recorded file at {}", clean(&rel)),
         ));
     }
     store.set_pinned(&rel, pinned)?;
     if pinned {
-        println!("pinned {rel}: prune will keep its whole history");
+        println!("pinned {}: prune will keep its whole history", clean(&rel));
     } else {
-        println!("unpinned {rel}: prune may remove its old versions again");
+        println!("unpinned {}: prune may remove its old versions again", clean(&rel));
     }
     Ok(())
 }
 
 fn cmd_verify(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let store = open_store(&store_dir, false, false)?;
+    let store = open_store_readonly(&store_dir)?;
     let report = store.verify()?;
     println!("chunks checked:   {}", report.chunks_checked);
     println!("contents checked: {}", report.contents_checked);
@@ -760,7 +1117,7 @@ fn cmd_verify(args: Args) -> io::Result<()> {
     }
     println!("problems:         {}", report.problems.len());
     for problem in &report.problems {
-        println!("  - {problem}");
+        println!("  - {}", clean(problem));
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
@@ -770,36 +1127,116 @@ fn cmd_verify(args: Args) -> io::Result<()> {
 
 fn cmd_rewind(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let mut store = open_store(&store_dir, false, false)?;
+    let mut store = if args.dry_run {
+        open_store_readonly(&store_dir)?
+    } else {
+        open_store(&store_dir, false, false)?
+    };
     let at_raw = args
         .at
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rewind needs --at <time>"))?;
-    // A time first, in either shape rewind has always taken; a word
-    // that is not a time is tried as a moment's name.
-    let at = match undoscope::web::parse_moment(&at_raw) {
+    // A moment of that exact name wins over time parsing, so a
+    // moment named like a date stays reachable. New moments cannot
+    // be named like dates.
+    let at = match store.moment_at(&at_raw)? {
         Some(t) => t,
-        None => store.moment_at(&at_raw)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("the --at time could not be read, and no moment is named '{at_raw}'"),
-            )
-        })?,
+        None => {
+            validate_at_shape(&at_raw)?;
+            undoscope::web::parse_moment(&at_raw).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "the --at time could not be read, and no moment is named '{}'",
+                        clean(&at_raw)
+                    ),
+                )
+            })?
+        }
     };
+    let now = undoscope::store::now_millis();
+    if at > now + 60_000 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the --at time {} is in the future; a rewind goes to a recorded past state",
+                fmt_ts(at)
+            ),
+        ));
+    }
     let root = store.root()?;
+    if args.dry_run {
+        let report = capture::rewind_preview(&store, &root, at)?;
+        println!(
+            "rewind preview: {} to {} would restore {}, remove {}, and leave {} already there",
+            clean(&root.display().to_string()),
+            fmt_ts(at),
+            report.restored,
+            report.removed,
+            report.unchanged
+        );
+        for failure in &report.failed {
+            println!("  - {}", clean(failure));
+        }
+        println!("nothing was changed. Run rewind without --dry-run to apply it");
+        return Ok(());
+    }
+    // A rewind that would remove every recorded file is almost
+    // always a mistyped time. It needs an explicit --yes, with the
+    // dry run named as the way to check first.
+    let preview = capture::rewind_preview(&store, &root, at)?;
+    let total = preview.restored + preview.removed + preview.unchanged;
+    if preview.removed > 0 && preview.removed == total && !args.yes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "rewinding to {} would remove every recorded file ({} of them); check with rewind --dry-run first, and add --yes if that is really what you mean",
+                fmt_ts(at),
+                preview.removed
+            ),
+        ));
+    }
     let report = capture::rewind_folder(&mut store, &root, at)?;
     println!(
         "rewound {} to {}: {} restored, {} removed, {} already there",
-        root.display(),
+        clean(&root.display().to_string()),
         fmt_ts(at),
         report.restored,
         report.removed,
         report.unchanged
     );
+    for failure in &report.failed {
+        println!("  - {}", clean(failure));
+    }
     println!("the state before this rewind was captured as snapshot versions");
-    println!(
-        "to undo it: undoscope rewind --at {}",
-        report.started_at - 1
-    );
+    println!("to undo it: undoscope rewind --at {}", report.undo_at);
+    Ok(())
+}
+
+// A datetime with non-numeric seconds must be refused, not read as
+// :00 seconds by a lenient parser.
+fn validate_at_shape(raw: &str) -> io::Result<()> {
+    let bytes = raw.as_bytes();
+    let looks_like_datetime = bytes.len() >= 16
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && (bytes[10] == b'T' || bytes[10] == b' ')
+        && bytes[13] == b':';
+    if looks_like_datetime && bytes.len() > 16 {
+        let rest = &raw[16..];
+        let valid = rest
+            .strip_prefix(':')
+            .map(|secs| secs.len() == 2 && secs.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or(false);
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the --at time '{}' could not be read; use YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS in UTC",
+                    clean(raw)
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -811,21 +1248,40 @@ fn cmd_prune(args: Args) -> io::Result<()> {
             "prune needs at least one rule: --older-than-days <n> or --max-mb <n>",
         ));
     }
-    let mut store = open_store(&store_dir, false, false)?;
+    let mut store = if args.dry_run {
+        open_store_readonly(&store_dir)?
+    } else {
+        open_store(&store_dir, false, false)?
+    };
     let older_than = args
         .older_than_days
         .map(|d| undoscope::store::age_cutoff(d, undoscope::store::now_millis()));
     let cap = args.max_mb.map(undoscope::store::mb_cap);
-    let report = store.prune(older_than, cap)?;
-    println!(
-        "pruned {} versions and {} chunks, freed {}",
-        report.versions_removed,
-        report.chunks_removed,
-        human_bytes(report.bytes_freed)
-    );
+    let report = if args.dry_run {
+        store.prune_dry_run(older_than, cap)?
+    } else {
+        store.prune(older_than, cap)?
+    };
+    if args.dry_run {
+        println!(
+            "prune preview: would remove {} versions and {} chunks, freeing {}",
+            report.versions_removed,
+            report.chunks_removed,
+            human_bytes(report.bytes_freed)
+        );
+        println!("nothing was removed. Run prune without --dry-run to apply it");
+    } else {
+        println!(
+            "pruned {} versions and {} chunks, freed {}",
+            report.versions_removed,
+            report.chunks_removed,
+            human_bytes(report.bytes_freed)
+        );
+    }
     if report.kept_pinned > 0 {
         println!(
-            "kept {} versions because their files are pinned",
+            "{} {} versions because their files are pinned",
+            if args.dry_run { "would keep" } else { "kept" },
             report.kept_pinned
         );
     }
@@ -834,7 +1290,7 @@ fn cmd_prune(args: Args) -> io::Result<()> {
 
 fn cmd_stats(args: Args) -> io::Result<()> {
     let store_dir = store_arg(&args).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let store = open_store(&store_dir, false, false)?;
+    let store = open_store_readonly(&store_dir)?;
     let s = store.stats()?;
     let ratio = if s.stored_bytes > 0 {
         s.raw_bytes as f64 / s.stored_bytes as f64
@@ -856,7 +1312,10 @@ fn cmd_stats(args: Args) -> io::Result<()> {
         s.stored_bytes,
         human_bytes(s.stored_bytes)
     );
-    println!("dedup ratio:   {ratio:.2}x ({saved:.1}% saved)");
+    println!("dedup ratio:   {ratio:.2}x ({saved:.1}% saved, index estimate; excludes the index itself and orphan chunk files)");
+    if saved < 0.0 {
+        println!("stored bytes exceed raw bytes here: small contents and encryption overhead cost more than dedup saves in this store");
+    }
     Ok(())
 }
 
@@ -882,11 +1341,15 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     };
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        println!("undoscope {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if cmd == "--help" || cmd == "-h" || cmd == "help" {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let args = match parse_args(rest) {
+    let args = match parse_args(cmd, rest) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {e}\n\n{USAGE}");
@@ -918,7 +1381,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", clean(&e.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -929,7 +1392,14 @@ mod tests {
     use super::parse_args;
 
     fn args(rest: &[&str]) -> Result<super::Args, String> {
-        parse_args(&rest.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        parse_args(
+            "timeline",
+            &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+    }
+
+    fn args_for(cmd: &str, rest: &[&str]) -> Result<super::Args, String> {
+        parse_args(cmd, &rest.iter().map(|s| s.to_string()).collect::<Vec<_>>())
     }
 
     #[test]
@@ -947,5 +1417,19 @@ mod tests {
     fn unknown_options_are_rejected_not_taken_as_paths() {
         assert!(args(&["--bogus"]).is_err());
         assert!(args(&["notes.md"]).is_ok());
+    }
+
+    #[test]
+    fn options_a_command_does_not_use_are_refused() {
+        // The dry-run footgun: these used to be silently ignored
+        // while the destructive command ran for real.
+        assert!(args_for("prune", &["--dry-run", "--max-mb", "0"]).is_ok());
+        assert!(args_for("rewind", &["--dry-run", "--at", "0"]).is_ok());
+        assert!(args_for("watch", &["folder", "--dry-run"]).is_err());
+        assert!(args_for("timeline", &["--encrypt"]).is_err());
+        assert!(args_for("search", &["hello", "world"]).is_err());
+        assert!(args_for("watch", &["folder", "extra"]).is_err());
+        assert!(args_for("timeline", &["--limit", "5", "--limit", "6"]).is_err());
+        assert!(args_for("verify", &["extra"]).is_err());
     }
 }

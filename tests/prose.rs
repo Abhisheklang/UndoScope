@@ -104,7 +104,7 @@ fn text_files_get_paragraph_events() {
 }
 
 #[test]
-fn code_block_inside_markdown_gets_no_event() {
+fn code_block_inside_markdown_gets_an_event() {
     let (root, mut store) = setup("codeblock");
     let file = root.join("run.md");
     fs::write(&file, "# Run\n\n```sh\nrun --fast\n```\n\nThen check the output.\n").unwrap();
@@ -112,9 +112,8 @@ fn code_block_inside_markdown_gets_no_event() {
     fs::write(&file, "# Run\n\n```sh\nrun --slow\n```\n\nThen check the output.\n").unwrap();
     let v2 = capture(&mut store, &root, &file);
 
-    // The change is real and the line counts show it; there is just no
-    // prose event for the inside of a code block.
-    assert!(store.events_for_version(v2).unwrap().is_empty());
+    // A code block change is named now, not silent.
+    assert_eq!(kinds(&store, v2), vec!["code-block-edited"]);
     let versions = store.versions_for("run.md").unwrap();
     assert_eq!(versions[0].lines_added, Some(1));
     assert_eq!(versions[0].lines_removed, Some(1));

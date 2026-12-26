@@ -1,0 +1,11 @@
+{
+  "expected": [
+    {
+      "kind": "function-renamed",
+      "subject": "makeSlug",
+      "to": "slugifyTitle"
+    }
+  ],
+  "language": "javascript",
+  "source": "hand-written fixture added 2026-12-26; JavaScript had no eval case before"
+}

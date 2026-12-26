@@ -1,0 +1,26 @@
+eval/cases/js-rename-fn/after.js --- JavaScript
+ 1    // Slug helpers for note titles.
+ 2    
+ 3    export function makeSlug(title) {
+ 4      const lowered = title.toLowerCase().normalize("NFKD");
+ 5      const ascii = lowered.replace(/[\u0300-\u036f]/g, "");
+ 6      const dashed = ascii.replace(/[^a-z0-9]+/g, "-");
+ 7      return dashed.replace(/^-+|-+$/g, "").slice(0, 80);
+ 8    }
+ 9    
+10    export function noteUrl(note) {
+11      return `/notes/${note.id}-${makeSlug(note.title)}`;
+    3 export function slugifyTitle(title) {
+    4   const lowered = title.toLowerCase().normalize("NFKD");
+    5   const ascii = lowered.replace(/[\u0300-\u036f]/g, "");
+    6   const dashed = ascii.replace(/[^a-z0-9]+/g, "-");
+    7   return dashed.replace(/^-+|-+$/g, "").slice(0, 80);
+    8 }
+    9 
+   10 export function noteUrl(note) {
+   11   return `/notes/${note.id}-${slugifyTitle(note.title)}`;
+   12 }
+   13 
+   14 export function tagUrl(tag) {
+   15   const clean = tag.trim().toLowerCase();
+

@@ -1,0 +1,13 @@
+eval/cases/tsx-add-fn/after.tsx --- TypeScript TSX
+22        </div>
+23      );
+24    }
+   26 export function PanelFooter(props: { updatedAt: string; pinned: boolean }) {
+   27   return (
+   28     <footer className="panel-foot">
+   29       <span>Updated {props.updatedAt}</span>
+   30       {props.pinned ? <span className="pinned">pinned</span> : null}
+   31     </footer>
+   32   );
+   33 }
+

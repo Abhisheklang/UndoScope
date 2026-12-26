@@ -1,7 +1,7 @@
 use crate::diff;
 use crate::prose;
 use crate::semantic;
-use crate::store::{FileSummary, now_millis, Store};
+use crate::store::{now_millis, FileSummary, Store, Version};
 use ignore::{Walk, WalkBuilder};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -15,122 +15,400 @@ pub enum Outcome {
     Deleted(i64),
 }
 
-// Paths inside the store are stored relative to the watched root, always
-// with forward slashes so the index reads the same on every platform.
-pub fn rel_string(root: &Path, abs: &Path) -> Option<String> {
-    let rel = abs.strip_prefix(root).ok()?;
-    let s = rel.to_string_lossy().replace('\\', "/");
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
+// The largest file capture will read into memory and store, by
+// default. A watched folder with a multi-GB log or VM image in it
+// used to be read whole, chunked, and stored version after version
+// with no limit anywhere. Files over the cap get a too-large marker
+// version naming their size, so the timeline says plainly that the
+// file was seen and not captured, instead of pretending it is not
+// there. UNDOSCOPE_MAX_FILE_MB raises or lowers the cap; 0 removes
+// it, at the operator's own risk.
+pub const DEFAULT_MAX_CAPTURE_BYTES: u64 = 64 * 1024 * 1024;
+
+pub fn max_capture_bytes() -> Option<u64> {
+    match std::env::var("UNDOSCOPE_MAX_FILE_MB") {
+        Ok(text) => match text.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(mb) => Some(mb.saturating_mul(1024 * 1024)),
+            Err(_) => Some(DEFAULT_MAX_CAPTURE_BYTES),
+        },
+        Err(_) => Some(DEFAULT_MAX_CAPTURE_BYTES),
     }
 }
 
+// Paths inside the store are stored relative to the watched root, always
+// with forward slashes so the index reads the same on every platform.
+// A path that is not valid UTF-8 has no exact recorded form: it
+// returns None here and capture refuses it loudly, rather than a
+// lossy conversion merging two different names into one history and
+// restoring to a mangled name.
+pub fn rel_string(root: &Path, abs: &Path) -> Option<String> {
+    let rel = abs.strip_prefix(root).ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    let text = rel.to_str()?;
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
+    #[cfg(not(windows))]
+    let text = text.to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn rel_or_err(root: &Path, abs: &Path) -> io::Result<Option<String>> {
+    if abs.strip_prefix(root).is_err() {
+        return Ok(None);
+    }
+    match rel_string(root, abs) {
+        Some(rel) => Ok(Some(rel)),
+        None => {
+            if abs == root {
+                Ok(None)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{} is not valid UTF-8, so its history cannot be recorded exactly; it was not captured",
+                        abs.display()
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn mode_of(meta: &fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::PermissionsExt;
+    Some((meta.permissions().mode() & 0o7777) as i64)
+}
+
+#[cfg(not(unix))]
+fn mode_of(_meta: &fs::Metadata) -> Option<i64> {
+    None
+}
+
+fn mtime_of(meta: &fs::Metadata) -> Option<i64> {
+    meta.modified().ok().and_then(|t| {
+        t.duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as i64)
+    })
+}
+
+// Reads a regular file without following a symlink swapped in after
+// the caller's check, without blocking on a FIFO, and without
+// reading past the capture cap. On Unix the open itself refuses
+// symlinks (O_NOFOLLOW) and does not block (O_NONBLOCK), and the
+// handle is then checked to be a regular file. Other platforms
+// check the metadata before and after the open; the window is
+// narrower than it was and is named in the report.
+fn read_capture_file(abs: &Path, cap: Option<u64>) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(target_os = "macos"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(target_os = "macos"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    let mut file = options.open(abs)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", abs.display()),
+        ));
+    }
+    if let Some(cap) = cap {
+        if meta.len() > cap {
+            return Err(too_large_error(abs, meta.len(), cap));
+        }
+    }
+    let limit = cap.map(|c| c + 1).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.by_ref().take(limit).read_to_end(&mut bytes)?;
+    if let Some(cap) = cap {
+        if bytes.len() as u64 > cap {
+            return Err(too_large_error(abs, bytes.len() as u64, cap));
+        }
+    }
+    Ok(bytes)
+}
+
+fn too_large_error(abs: &Path, size: u64, cap: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{} is {size} bytes, over the {cap} byte capture limit (UNDOSCOPE_MAX_FILE_MB changes it)",
+            abs.display()
+        ),
+    )
+}
+
+
+// Records a symlink state: the target text is the content, the kind
+// says it is a link, so a restore can recreate the link instead of
+// writing the target text as a file or losing the link entirely.
+fn record_symlink(
+    store: &mut Store,
+    rel: &str,
+    abs: &Path,
+    kind: &str,
+) -> io::Result<i64> {
+    let target = fs::read_link(abs)?;
+    let target_text = target.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the symlink at {} points at a path that is not valid UTF-8, so it cannot be recorded exactly",
+                abs.display()
+            ),
+        )
+    })?;
+    let bytes = target_text.as_bytes().to_vec();
+    store.with_write_lock(|store| {
+        let hash = store.put_content(&bytes)?;
+        store.add_version(
+            rel,
+            Some(&hash),
+            bytes.len() as i64,
+            kind,
+            None,
+            None,
+            now_millis(),
+        )
+    })
+}
+
 // Records the current state of one file. If the content matches the latest
-// recorded version this is a no-op, which is what makes rescans and chatty
-// filesystem events cheap.
+// recorded version this is a no-op for the timeline, which is what makes
+// rescans and chatty filesystem events cheap, but the content is still
+// handed to the store so a damaged or missing chunk file is rewritten
+// from the bytes in hand instead of staying damaged forever.
 pub fn capture_path(store: &mut Store, root: &Path, abs: &Path) -> io::Result<Outcome> {
-    let rel = match rel_string(root, abs) {
+    capture_path_with_cap(store, root, abs, max_capture_bytes())
+}
+
+pub fn capture_path_with_cap(
+    store: &mut Store,
+    root: &Path,
+    abs: &Path,
+    cap: Option<u64>,
+) -> io::Result<Outcome> {
+    let rel = match rel_or_err(root, abs)? {
         Some(r) => r,
         None => return Ok(Outcome::Unchanged),
     };
-    // A symlink is not a file in the folder. The tree walk skips
-    // them, but the watcher hands event paths straight here, and
-    // following one would pull the link target's contents into the
-    // history even though they live outside the watched folder.
-    if fs::symlink_metadata(abs)
+    let prev = store.latest_version(&rel)?;
+    let link_meta = fs::symlink_metadata(abs).ok();
+    // A symlink is not followed: its target may live outside the
+    // folder. But a recorded file replaced by a symlink has changed
+    // state, and that change is recorded as a symlink version, not
+    // silently left as the old content and not read through.
+    if link_meta
+        .as_ref()
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        return Ok(Outcome::Unchanged);
+        return match &prev {
+            Some(p) if p.kind == "symlink" => {
+                let target = fs::read_link(abs)?;
+                let same = target
+                    .to_str()
+                    .map(|t| {
+                        p.hash.as_deref()
+                            == Some(blake3::hash(t.as_bytes()).to_hex().to_string().as_str())
+                    })
+                    .unwrap_or(false);
+                if same {
+                    Ok(Outcome::Unchanged)
+                } else {
+                    Ok(Outcome::Captured(record_symlink(
+                        store, &rel, abs, "symlink",
+                    )?))
+                }
+            }
+            Some(p) if p.hash.is_some() || p.kind == "too-large" => Ok(Outcome::Captured(
+                record_symlink(store, &rel, abs, "symlink")?,
+            )),
+            _ => Ok(Outcome::Unchanged),
+        };
     }
-    let prev = store.latest_version(&rel)?;
-
-    if !abs.exists() {
+    if link_meta.is_none() {
         return match prev {
-            Some(p) if p.hash.is_some() => {
-                let id = store.add_version(
-                    &rel,
-                    None,
-                    0,
-                    "deleted",
-                    None,
-                    None,
-                    now_millis(),
-                )?;
-                store.add_events(id, &[semantic::file_deleted()])?;
+            Some(p) if p.hash.is_some() || p.kind == "too-large" => {
+                let id = store.with_write_lock(|store| {
+                    let id = store.add_version(
+                        &rel,
+                        None,
+                        0,
+                        "deleted",
+                        None,
+                        None,
+                        now_millis(),
+                    )?;
+                    store.add_events(id, &[semantic::file_deleted()])?;
+                    Ok(id)
+                })?;
                 Ok(Outcome::Deleted(id))
             }
             _ => Ok(Outcome::Unchanged),
         };
     }
-    if !abs.is_file() {
+    let Some(meta) = link_meta else {
+        return Ok(Outcome::Unchanged);
+    };
+    if !meta.is_file() {
+        // A directory or device where a file was. Capture records
+        // nothing for it; restore and rewind refuse to overwrite it
+        // because their snapshot cannot capture it either.
         return Ok(Outcome::Unchanged);
     }
-    let bytes = match fs::read(abs) {
+    if let Some(cap) = cap {
+        if meta.len() > cap {
+            let size = meta.len() as i64;
+            let mtime = mtime_of(&meta);
+            if let Some(p) = &prev {
+                if p.kind == "too-large" && p.size == size && p.mtime_ms == mtime {
+                    return Ok(Outcome::Unchanged);
+                }
+            }
+            let id = store.add_version_meta(
+                &rel,
+                None,
+                size,
+                "too-large",
+                None,
+                None,
+                now_millis(),
+                mode_of(&meta),
+                mtime,
+            )?;
+            return Ok(Outcome::Captured(id));
+        }
+    }
+    let bytes = match read_capture_file(abs, cap) {
         Ok(b) => b,
-        // A file can vanish or be mid-write between the event and the read.
-        // Skipping is right: the next event or scan will see it settled.
-        Err(_) => return Ok(Outcome::Unchanged),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Vanished between the check and the read. The next
+            // event or sweep records the deletion with full context.
+            return Ok(Outcome::Unchanged);
+        }
+        // A read error is reported, not swallowed as Unchanged: a
+        // file that cannot be read is not a file that did not
+        // change, and scan and sweep isolate the error per file.
+        Err(e) => return Err(e),
     };
-
     let hash = blake3::hash(&bytes).to_hex().to_string();
     if let Some(p) = &prev {
-        if p.hash.as_deref() == Some(hash.as_str()) {
+        if p.hash.as_deref() == Some(hash.as_str()) && p.kind != "symlink" {
+            // Self-heal any damaged chunk from the bytes in hand.
+            store.put_content(&bytes)?;
+            // A permission change with no content change is still a
+            // state change a restore should be able to undo.
+            let mode = mode_of(&meta);
+            if mode.is_some() && p.mode.is_some() && mode != p.mode {
+                let id = record(
+                    store,
+                    &rel,
+                    &bytes,
+                    "modified",
+                    prev.as_ref(),
+                    mode,
+                    mtime_of(&meta),
+                )?;
+                return Ok(Outcome::Captured(id));
+            }
             return Ok(Outcome::Unchanged);
         }
     }
-
     let kind = match &prev {
         None => "created",
-        Some(p) if p.hash.is_none() => "created",
+        Some(p) if p.hash.is_none() && p.kind != "too-large" => "created",
         Some(_) => "modified",
     };
-    let id = record(store, &rel, &bytes, &kind, prev.as_ref())?;
+    let id = record(
+        store,
+        &rel,
+        &bytes,
+        kind,
+        prev.as_ref(),
+        mode_of(&meta),
+        mtime_of(&meta),
+    )?;
     Ok(Outcome::Captured(id))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record(
     store: &mut Store,
     rel: &str,
     bytes: &[u8],
     kind: &str,
-    prev: Option<&crate::store::Version>,
+    prev: Option<&Version>,
+    mode: Option<i64>,
+    mtime_ms: Option<i64>,
 ) -> io::Result<i64> {
     let counts = match prev {
-        Some(p) => match &p.hash {
+        Some(p) if p.kind != "symlink" => match &p.hash {
             Some(old_hash) => store
                 .read_content(old_hash)
                 .ok()
                 .and_then(|old| diff::line_counts(&old, bytes)),
             None => None,
         },
-        None => None,
+        _ => None,
     };
     let (added, removed) = match counts {
         Some((a, r)) => (Some(a), Some(r)),
         None => (None, None),
     };
-    let hash = store.put_content(bytes)?;
-    let id = store.add_version(
-        rel,
-        Some(&hash),
-        bytes.len() as i64,
-        kind,
-        added,
-        removed,
-        now_millis(),
-    )?;
-    attach_events(store, id, rel, bytes, kind, prev)?;
-    Ok(id)
+    // Content, version, and events land in one transaction under
+    // the store write lock. A failure attaching events no longer
+    // leaves a version that the next capture sees as latest and
+    // never names, and prune cannot interleave with the recording.
+    let rel_owned = rel.to_string();
+    let bytes_owned = bytes.to_vec();
+    let kind_owned = kind.to_string();
+    let prev_owned = prev.cloned();
+    store.with_write_lock(|store| {
+        let hash = store.put_content(&bytes_owned)?;
+        let id = store.add_version_meta(
+            &rel_owned,
+            Some(&hash),
+            bytes_owned.len() as i64,
+            &kind_owned,
+            added,
+            removed,
+            now_millis(),
+            mode,
+            mtime_ms,
+        )?;
+        attach_events(
+            store,
+            id,
+            &rel_owned,
+            &bytes_owned,
+            &kind_owned,
+            prev_owned.as_ref(),
+        )?;
+        Ok(id)
+    })
 }
 
-// Semantic events for a version, recorded alongside it. A created file
-// gets a file-created event, plus a file-renamed event when its content
-// matches a file that was deleted, which is the only evidence a rename
-// leaves. A modified code file gets the events the tree comparison
-// finds; anything else gets none and keeps its line counts.
 fn attach_events(
     store: &Store,
     version_id: i64,
@@ -148,7 +426,7 @@ fn attach_events(
             }
             store.add_events(version_id, &events)
         }
-        "modified" => {
+        "modified" | "snapshot" | "restored" => {
             let events = match prev {
                 Some(p) => match &p.hash {
                     Some(old_hash) => store
@@ -308,6 +586,9 @@ pub fn cross_file_moves(store: &Store, version_ids: &[i64]) -> io::Result<usize>
         }
     }
     scored.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
+    // The delete-and-replace of events lands under the store write
+    // lock, so prune cannot remove a version between the two.
+    store.with_write_lock_ref(|store| {
     let mut used_old: HashSet<usize> = HashSet::new();
     let mut used_new: HashSet<usize> = HashSet::new();
     let mut made = 0;
@@ -357,6 +638,7 @@ pub fn cross_file_moves(store: &Store, version_ids: &[i64]) -> io::Result<usize>
         made += 1;
     }
     Ok(made)
+    })
 }
 
 // Records the current state of a file as a snapshot version, even when that
@@ -370,38 +652,81 @@ pub fn capture_snapshot(
     abs: &Path,
     target_hash: Option<&str>,
 ) -> io::Result<()> {
-    let rel = match rel_string(root, abs) {
+    let rel = match rel_or_err(root, abs)? {
         Some(r) => r,
-        None => return Ok(()),
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is outside the watched folder", abs.display()),
+            ))
+        }
     };
-    // A symlink has no state of its own to snapshot; what it points
-    // at lives outside the folder and is not this file's content.
-    if fs::symlink_metadata(abs)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Ok(());
-    }
     let prev = store.latest_version(&rel)?;
-    if !abs.exists() {
-        if target_hash.is_some() {
-            if let Some(p) = &prev {
-                if p.hash.is_some() {
-                    store.add_version(&rel, None, 0, "snapshot", None, None, now_millis())?;
-                }
+    // Fail closed. Whatever is at the path now must be recorded
+    // before anything overwrites it: a symlink is recorded as a
+    // symlink, an absence as an absence, a regular file as its
+    // content. A directory, an unreadable file, or a file over the
+    // capture limit cannot be snapshotted, so the restore or
+    // rewind that asked for the snapshot is refused instead of
+    // destroying the only copy and calling it undoable.
+    let meta = match fs::symlink_metadata(abs) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if target_hash.is_some() {
+                store.add_version(&rel, None, 0, "snapshot", None, None, now_millis())?;
             }
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(abs)?;
+        let same_as_target = target
+            .to_str()
+            .map(|t| {
+                target_hash
+                    == Some(blake3::hash(t.as_bytes()).to_hex().to_string().as_str())
+            })
+            .unwrap_or(false);
+        if !same_as_target {
+            record_symlink(store, &rel, abs, "symlink")?;
         }
         return Ok(());
     }
-    let bytes = match fs::read(abs) {
-        Ok(b) => b,
-        Err(_) => return Ok(()),
-    };
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is not a regular file, so its current state cannot be captured before overwriting it; nothing was changed",
+                abs.display()
+            ),
+        ));
+    }
+    let bytes = read_capture_file(abs, max_capture_bytes()).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "the current state of {} could not be captured ({e}); nothing was changed",
+                abs.display()
+            ),
+        )
+    })?;
     let hash = blake3::hash(&bytes).to_hex().to_string();
     if Some(hash.as_str()) == target_hash {
+        // Already holding the target content. Still make sure the
+        // store really holds it, healing any damaged chunk.
+        store.put_content(&bytes)?;
         return Ok(());
     }
-    record(store, &rel, &bytes, "snapshot", prev.as_ref())?;
+    record(
+        store,
+        &rel,
+        &bytes,
+        "snapshot",
+        prev.as_ref(),
+        mode_of(&meta),
+        mtime_of(&meta),
+    )?;
     Ok(())
 }
 
@@ -414,6 +739,10 @@ pub fn scan_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
     let (count, batch) = scan_tree_ids(store, root)?;
     cross_file_moves(store, &batch)?;
     Ok(count)
+}
+
+fn canonical_root(root: &Path) -> PathBuf {
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
 }
 
 // Directory names that hold machine-generated content: dependency
@@ -445,9 +774,15 @@ pub fn builtin_skip_dir(name: &std::ffi::OsStr) -> bool {
 // .git folder, the built-in skip list and the store itself (if it
 // sits inside the root) are never entered.
 fn build_walker(root: &Path, store_dir: &Path) -> Walk {
-    let store_dir = store_dir.to_path_buf();
+    // Canonical on both sides. A relative or symlinked --store
+    // inside the watched folder used to defeat this exclusion, and
+    // the store captured its own index and chunks as they changed.
+    let store_dir = store_dir
+        .canonicalize()
+        .unwrap_or_else(|_| store_dir.to_path_buf());
     WalkBuilder::new(root)
         .hidden(false)
+        .follow_links(false)
         .require_git(false)
         .git_ignore(true)
         .git_global(false)
@@ -469,6 +804,13 @@ fn build_walker(root: &Path, store_dir: &Path) -> Walk {
             if p.starts_with(&store_dir) {
                 return false;
             }
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                if let Ok(canonical) = p.canonicalize() {
+                    if canonical.starts_with(&store_dir) {
+                        return false;
+                    }
+                }
+            }
             true
         })
         .build()
@@ -479,20 +821,37 @@ fn build_walker(root: &Path, store_dir: &Path) -> Walk {
 // window before checking (the watcher, after a directory burst, has
 // deletions of its own to add).
 pub fn scan_tree_ids(store: &mut Store, root: &Path) -> io::Result<(usize, Vec<i64>)> {
+    let root = canonical_root(root);
     let store_dir = store.dir().to_path_buf();
     let mut count = 0;
     let mut batch: Vec<i64> = Vec::new();
-    for entry in build_walker(root, &store_dir) {
+    let mut errors: Vec<String> = Vec::new();
+    for entry in build_walker(&root, &store_dir) {
         let entry = match entry {
             Ok(e) => e,
-            Err(_) => continue,
+            Err(e) => {
+                errors.push(e.to_string());
+                continue;
+            }
         };
-        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-            if let Outcome::Captured(id) = capture_path(store, root, entry.path())? {
-                count += 1;
-                batch.push(id);
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        let is_link = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+        if is_file || is_link {
+            // One bad file must not abort the scan: an unreadable
+            // file, a non-UTF8 name, or a wedged content is logged
+            // and the rest of the tree is still captured.
+            match capture_path(store, &root, entry.path()) {
+                Ok(Outcome::Captured(id)) => {
+                    count += 1;
+                    batch.push(id);
+                }
+                Ok(_) => {}
+                Err(e) => errors.push(format!("{}: {e}", entry.path().display())),
             }
         }
+    }
+    for error in &errors {
+        eprintln!("undoscope: scan skipped {error}");
     }
     Ok((count, batch))
 }
@@ -538,7 +897,41 @@ pub fn sweep_tree(store: &mut Store, root: &Path) -> io::Result<usize> {
 // as (recorded path, was a deletion). The watcher prints these so a
 // sweep capture is as visible in its output as an event capture; the
 // count alone used to leave it silent about which files it had seen.
+// A snapshot of the tree as it stands: recorded path to (size,
+// mtime). The watcher takes one when capture resumes after a pause,
+// so changes made while paused are the new baseline and are not
+// captured on resume or by later sweeps. A file that changes again
+// after the baseline is captured normally.
+pub fn tree_baseline(root: &Path, store_dir: &Path) -> HashMap<String, (i64, i64)> {
+    let root = canonical_root(root);
+    let mut out = HashMap::new();
+    for entry in build_walker(&root, store_dir) {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        if let Some(rel) = rel_string(&root, entry.path()) {
+            if let Ok(meta) = entry.metadata() {
+                out.insert(
+                    rel,
+                    (meta.len() as i64, mtime_of(&meta).unwrap_or(0)),
+                );
+            }
+        }
+    }
+    out
+}
+
 pub fn sweep_changes(store: &mut Store, root: &Path) -> io::Result<Vec<(String, bool)>> {
+    sweep_changes_excluding(store, root, &mut None)
+}
+
+pub fn sweep_changes_excluding(
+    store: &mut Store,
+    root: &Path,
+    baseline: &mut Option<HashMap<String, (i64, i64)>>,
+) -> io::Result<Vec<(String, bool)>> {
+    let root = canonical_root(root);
     let store_dir = store.dir().to_path_buf();
     let latest: HashMap<String, FileSummary> = store
         .file_summaries()?
@@ -548,57 +941,128 @@ pub fn sweep_changes(store: &mut Store, root: &Path) -> io::Result<Vec<(String, 
     let mut seen: HashSet<String> = HashSet::new();
     let mut batch: Vec<i64> = Vec::new();
     let mut changes: Vec<(String, bool)> = Vec::new();
-    for entry in build_walker(root, &store_dir) {
+    let mut errors: Vec<String> = Vec::new();
+    for entry in build_walker(&root, &store_dir) {
         let entry = match entry {
             Ok(e) => e,
-            Err(_) => continue,
+            Err(e) => {
+                errors.push(e.to_string());
+                continue;
+            }
         };
-        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        let is_link = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+        if !is_file && !is_link {
             continue;
         }
         let abs = entry.path();
-        let Some(rel) = rel_string(root, abs) else {
+        let Some(rel) = rel_string(&root, abs) else {
+            errors.push(format!(
+                "{}: not valid UTF-8, not captured",
+                abs.display()
+            ));
             continue;
         };
         seen.insert(rel.clone());
-        if let Some(sum) = latest.get(&rel) {
-            if sum.latest_kind != "deleted" && unchanged_since(abs, sum) {
-                continue;
+        if is_file {
+            if let Some(baseline) = baseline.as_mut() {
+                if let Ok(meta) = fs::metadata(abs) {
+                    let stat = (meta.len() as i64, mtime_of(&meta).unwrap_or(0));
+                    if baseline.get(&rel) == Some(&stat) {
+                        continue;
+                    }
+                    baseline.remove(&rel);
+                }
             }
         }
-        if let Outcome::Captured(id) = capture_path(store, root, abs)? {
-            changes.push((rel, false));
-            batch.push(id);
+        if is_file {
+            if let Some(sum) = latest.get(&rel) {
+                if sum.latest_kind != "deleted"
+                    && sum.latest_kind != "symlink"
+                    && unchanged_since(abs, sum)
+                {
+                    continue;
+                }
+            }
+        }
+        match capture_path(store, &root, abs) {
+            Ok(Outcome::Captured(id)) => {
+                changes.push((rel, false));
+                batch.push(id);
+            }
+            Ok(Outcome::Deleted(id)) => {
+                changes.push((rel, true));
+                batch.push(id);
+            }
+            Ok(Outcome::Unchanged) => {}
+            Err(e) => errors.push(format!("{}: {e}", abs.display())),
         }
     }
-    // Files the index knows but the walk never met. If one is gone
-    // from disk, its deletion is recorded here; if it is still there
-    // (an ignore rule changed, say), it is left alone.
+    // Files the index knows but the walk never met. Gone from disk
+    // means a deletion to record; still there in any form (an
+    // ignore rule changed, or it became a symlink the walk does not
+    // yield as a file) means capture_path decides its state. One
+    // failure does not stop the rest or the cross-file check.
     for path in latest.keys() {
         if seen.contains(path) {
             continue;
         }
         let abs = root.join(path);
-        if !abs.exists() {
-            if let Outcome::Deleted(id) = capture_path(store, root, &abs)? {
+        // A regular file the walk did not yield is ignored or
+        // skipped now; capturing it here would override the ignore
+        // rules. Only an absence or a symlink (a state change the
+        // walk may not surface) is decided here.
+        match fs::symlink_metadata(&abs) {
+            Ok(m) if m.is_file() => continue,
+            Ok(m) if m.is_dir() => continue,
+            _ => {}
+        }
+        // A file absent from the pause baseline was deleted while
+        // paused (or never present); recording its deletion now
+        // would capture paused-period state.
+        if let Some(baseline) = baseline.as_mut() {
+            if !baseline.contains_key(path) {
+                continue;
+            }
+            baseline.remove(path);
+        }
+        match capture_path(store, &root, &abs) {
+            Ok(Outcome::Captured(id)) => {
+                changes.push((path.clone(), false));
+                batch.push(id);
+            }
+            Ok(Outcome::Deleted(id)) => {
                 changes.push((path.clone(), true));
                 batch.push(id);
             }
+            Ok(Outcome::Unchanged) => {}
+            Err(e) => errors.push(format!("{}: {e}", abs.display())),
         }
+    }
+    for error in &errors {
+        eprintln!("undoscope: sweep skipped {error}");
     }
     cross_file_moves(store, &batch)?;
     Ok(changes)
 }
 
-// What a folder rewind did, per file. started_at is the moment the
-// rewind began: rewinding to just before it is the undo of this rewind,
-// because every snapshot and post-rewind capture carries a later time.
+// What a folder rewind did, per file. started_at is kept for the
+// undo hint older callers print (started_at - 1): snapshots are
+// stamped strictly after everything recorded before the rewind and
+// post-rewind captures strictly after the snapshots, so that hint
+// lands exactly on the snapshot batch even when the whole rewind
+// happens inside one millisecond. undo_at names that moment
+// directly.
 #[derive(Debug, Default)]
 pub struct RewindReport {
     pub restored: usize, // files put back to an earlier state
     pub removed: usize,  // files deleted because they did not exist yet then
     pub unchanged: usize,
     pub started_at: i64,
+    pub undo_at: i64,
+    // Per-file failures and files left alone, in plain words.
+    pub failed: Vec<String>,
+    pub dry_run: bool,
 }
 
 // The on-disk path a recorded file maps to, with the escapes closed
@@ -635,104 +1099,519 @@ fn target_path(root: &Path, rel: &str) -> io::Result<PathBuf> {
     for part in &parts[..parts.len() - 1] {
         cur.push(part);
         if let Ok(md) = fs::symlink_metadata(&cur) {
-            if md.file_type().is_symlink() {
-                return Err(escapes());
+            if md.file_type().is_symlink() || !md.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "the recorded path {rel} passes through {}, which is not a real folder inside the watched folder",
+                        cur.display()
+                    ),
+                ));
             }
         }
     }
     Ok(abs)
 }
 
-// Writes a file's restored content. If the path itself has become a
-// symlink, the link is replaced by a real file: the content lands
-// where the history says the file is, never through the link into
-// whatever it points at.
-fn write_restored(abs: &Path, bytes: &[u8]) -> io::Result<()> {
+// Writes a file's restored content atomically: a unique temp file
+// in the same folder, synced, then renamed over the target, so a
+// crash mid-restore leaves the old file or the new one, never half
+// of each. A symlink at the path is replaced, never written
+// through. Permission bits come from the recorded version when it
+// has them, else from the file being replaced, so the executable
+// bit survives a restore. Ownership, xattrs, and mtime are not
+// recorded and are not restored; the usage text says so.
+fn write_restored(abs: &Path, bytes: &[u8], mode: Option<i64>) -> io::Result<()> {
+    use std::io::Write;
+    let parent = abs.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "restore target has no parent folder")
+    })?;
+    fs::create_dir_all(parent)?;
+    let existing_mode = fs::symlink_metadata(abs)
+        .ok()
+        .filter(|m| m.is_file())
+        .and_then(|m| mode_of(&m));
+    let want_mode = mode.or(existing_mode);
+    let mut rand = [0u8; 8];
+    {
+        use chacha20poly1305::aead::rand_core::RngCore;
+        chacha20poly1305::aead::OsRng.fill_bytes(&mut rand);
+    }
+    let tmp = parent.join(format!(
+        ".undoscope-restore-{}-{}",
+        std::process::id(),
+        rand.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    ));
+    let write_tmp = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        if let Some(mode) = want_mode {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode as u32 & 0o7777))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_tmp {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Rename over the target. On Windows that fails while the
+    // target exists, so remove it first there; the snapshot taken
+    // before the restore is what makes that window recoverable.
+    #[cfg(windows)]
+    if fs::symlink_metadata(abs).is_ok() {
+        if let Err(e) = fs::remove_file(abs) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    match fs::rename(&tmp, abs) {
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn remove_current(abs: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(abs) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is a folder, not a file; it was left alone", abs.display()),
+        )),
+        Ok(_) => fs::remove_file(abs),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn apply_symlink(abs: &Path, target_text: &str) -> io::Result<()> {
     if let Some(parent) = abs.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::symlink_metadata(abs)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
+    remove_current(abs)?;
+    #[cfg(unix)]
     {
-        fs::remove_file(abs)?;
+        std::os::unix::fs::symlink(target_text, abs)
     }
-    fs::write(abs, bytes)
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target_text, abs).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "recreating the symlink at {} failed ({e}); Windows may require developer mode or an elevated prompt for symlinks",
+                    abs.display()
+                ),
+            )
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "recreating a symlink is not supported on this platform",
+        ))
+    }
 }
 
 // Puts one file into the state a target version describes, assuming the
 // current state has already been snapshotted by the caller.
-fn apply_state(store: &Store, root: &Path, target: &crate::store::Version) -> io::Result<()> {
+fn apply_state(store: &Store, root: &Path, target: &Version) -> io::Result<()> {
     let abs = target_path(root, &target.path)?;
+    if target.kind == "too-large" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} was recorded as too large to capture, so there is no content to restore",
+                target.path
+            ),
+        ));
+    }
     match &target.hash {
         Some(hash) => {
             let bytes = store.read_content(hash)?;
-            write_restored(&abs, &bytes)?;
+            if target.kind == "symlink" {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("the recorded symlink target for {} is damaged", target.path),
+                    )
+                })?;
+                apply_symlink(&abs, &text)
+            } else {
+                write_restored(&abs, &bytes, target.mode)
+            }
+        }
+        None => remove_current(&abs),
+    }
+}
+
+// After a restore or rewind, the newest version must describe the
+// state the file is actually in, or prune can delete the live
+// file's history and the timeline misstates the present. Capturing
+// the file normally does that; when it cannot (the restored file
+// is over the capture limit, so capture records a too-large
+// marker), a restored version naming the target content is
+// recorded directly.
+fn ensure_latest_state(
+    store: &mut Store,
+    root: &Path,
+    abs: &Path,
+    rel: &str,
+    target: Option<&Version>,
+) -> io::Result<()> {
+    let _ = capture_path(store, root, abs)?;
+    let latest = store.latest_version(rel)?;
+    match target {
+        Some(t) => {
+            let describes = match (&latest, &t.hash) {
+                (Some(l), Some(h)) => l.hash.as_deref() == Some(h.as_str()),
+                (Some(l), None) => l.hash.is_none(),
+                _ => false,
+            };
+            if !describes {
+                store.add_version_meta(
+                    rel,
+                    t.hash.as_deref(),
+                    t.size,
+                    if t.hash.is_some() { "restored" } else { "deleted" },
+                    None,
+                    None,
+                    now_millis(),
+                    t.mode,
+                    None,
+                )?;
+            }
         }
         None => {
-            if abs.exists() {
-                fs::remove_file(&abs)?;
+            if let Some(l) = latest {
+                if l.hash.is_some() {
+                    store.add_version(rel, None, 0, "deleted", None, None, now_millis())?;
+                }
             }
         }
     }
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RewindAction {
+    Restore,
+    Remove,
+    Unchanged,
+    LeaveAlone,
+}
+
+struct RewindPlan {
+    path: String,
+    abs: PathBuf,
+    target: Option<Version>,
+    action: RewindAction,
+}
+
+// Works out what a rewind would do to every recorded file, and
+// validates all of it before anything is mutated: target paths,
+// target contents readable and hash-verified, current states
+// snapshot-able. A failure anywhere is a failure of the whole
+// rewind, reported with every problem named, instead of a
+// half-rewound folder and one error line.
+fn plan_rewind(
+    store: &Store,
+    root: &Path,
+    at_millis: i64,
+) -> io::Result<(Vec<RewindPlan>, Vec<String>)> {
+    let mut plans = Vec::new();
+    let mut failures = Vec::new();
+    for path in store.all_paths()? {
+        let target = store.version_at(&path, at_millis)?;
+        let abs = match target_path(root, &path) {
+            Ok(abs) => abs,
+            Err(e) => {
+                failures.push(e.to_string());
+                continue;
+            }
+        };
+        // Current state must be snapshot-able if it exists.
+        let current_meta = fs::symlink_metadata(&abs).ok();
+        let mut snapshot_able = true;
+        if let Some(meta) = &current_meta {
+            if meta.file_type().is_symlink() {
+                if fs::read_link(&abs)
+                    .map(|t| t.to_str().is_none())
+                    .unwrap_or(true)
+                {
+                    failures.push(format!(
+                        "{path}: the current symlink target is not valid UTF-8 and cannot be captured before overwriting it"
+                    ));
+                    snapshot_able = false;
+                }
+            } else if meta.is_file() {
+                if let Err(e) = read_capture_file(&abs, max_capture_bytes()) {
+                    failures.push(format!(
+                        "{path}: the current state cannot be captured ({e})"
+                    ));
+                    snapshot_able = false;
+                }
+            } else {
+                failures.push(format!(
+                    "{path}: a folder or special file is in the way and cannot be captured before overwriting it"
+                ));
+                snapshot_able = false;
+            }
+        }
+        if !snapshot_able {
+            continue;
+        }
+        let current_hash: Option<String> = match &current_meta {
+            Some(meta) if meta.file_type().is_symlink() => fs::read_link(&abs)
+                .ok()
+                .and_then(|t| t.to_str().map(|t| blake3::hash(t.as_bytes()).to_hex().to_string())),
+            Some(meta) if meta.is_file() => read_capture_file(&abs, max_capture_bytes())
+                .ok()
+                .map(|b| blake3::hash(&b).to_hex().to_string()),
+            _ => None,
+        };
+        let current_is_link = current_meta
+            .as_ref()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        match target {
+            Some(t) => {
+                if t.kind == "too-large" {
+                    plans.push(RewindPlan {
+                        path: path.clone(),
+                        abs,
+                        target: Some(t),
+                        action: RewindAction::LeaveAlone,
+                    });
+                    failures.push(format!(
+                        "{path}: left alone, its state at that time was recorded as too large to capture"
+                    ));
+                    continue;
+                }
+                if let Some(hash) = &t.hash {
+                    if let Err(e) = store.read_content(hash) {
+                        failures.push(format!(
+                            "{path}: the recorded content cannot be read back ({e})"
+                        ));
+                        continue;
+                    }
+                }
+                let same_kind = (t.kind == "symlink") == current_is_link;
+                let same_mode = match (t.mode, current_meta.as_ref().and_then(mode_of)) {
+                    (Some(want), Some(have)) => want == have,
+                    _ => true,
+                };
+                let action = if current_hash == t.hash
+                    && same_kind
+                    && same_mode
+                    && current_meta.is_some()
+                {
+                    RewindAction::Unchanged
+                } else if current_meta.is_none() && t.hash.is_none() {
+                    RewindAction::Unchanged
+                } else if t.hash.is_none() {
+                    RewindAction::Remove
+                } else {
+                    RewindAction::Restore
+                };
+                plans.push(RewindPlan {
+                    path,
+                    abs,
+                    target: Some(t),
+                    action,
+                });
+            }
+            None => {
+                // No recorded state at that moment: the file arrived
+                // later, as far as history knows.
+                let latest = store.latest_version(&path)?;
+                let recorded_present = latest
+                    .as_ref()
+                    .map(|l| l.hash.is_some() || l.kind == "too-large")
+                    .unwrap_or(false);
+                let action = if current_meta.is_some() && recorded_present {
+                    RewindAction::Remove
+                } else {
+                    RewindAction::Unchanged
+                };
+                plans.push(RewindPlan {
+                    path,
+                    abs,
+                    target: None,
+                    action,
+                });
+            }
+        }
+    }
+    Ok((plans, failures))
+}
+
+// What a rewind would do, changing nothing.
+pub fn rewind_preview(store: &Store, root: &Path, at_millis: i64) -> io::Result<RewindReport> {
+    let (plans, failures) = plan_rewind(store, root, at_millis)?;
+    let mut report = RewindReport {
+        failed: failures,
+        dry_run: true,
+        ..Default::default()
+    };
+    for plan in &plans {
+        match plan.action {
+            RewindAction::Restore => report.restored += 1,
+            RewindAction::Remove => report.removed += 1,
+            RewindAction::Unchanged | RewindAction::LeaveAlone => report.unchanged += 1,
+        }
+    }
+    Ok(report)
+}
+
 // Rewinds a whole folder to a moment in time: every recorded file goes
 // back to the newest version captured at or before that moment, and a
 // file with no version that far back is removed, because as far as the
 // history knows it did not exist yet. Files on disk that were never
-// recorded are left alone. Each file's current state is snapshotted
-// first, and the state the rewind leaves behind is recorded too, so
-// rewinding to just before the rewind started undoes it.
+// recorded are left alone, as are empty folders and ignored files:
+// a rewind restores recorded file contents and permission bits, it
+// does not recreate the folder tree exactly. Each file's current
+// state is snapshotted first, in a batch stamped after everything
+// recorded before, and the state the rewind leaves behind is
+// recorded after that, so rewinding to undo_at undoes this rewind.
 pub fn rewind_folder(store: &mut Store, root: &Path, at_millis: i64) -> io::Result<RewindReport> {
+    let (plans, failures) = plan_rewind(store, root, at_millis)?;
+    // LeaveAlone notes are not preflight failures; everything else
+    // in the list aborts the rewind before any file is touched.
+    let blocking: Vec<&String> = failures
+        .iter()
+        .filter(|f| !f.contains("left alone"))
+        .collect();
+    if !blocking.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "rewind refused, nothing was changed: {}",
+                blocking
+                    .iter()
+                    .map(|f| f.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        ));
+    }
+    let snap_at = now_millis().max(store.max_captured_at()? + 1);
     let mut report = RewindReport {
-        started_at: now_millis(),
+        started_at: snap_at + 1,
+        undo_at: snap_at,
+        failed: failures,
         ..Default::default()
     };
-    for path in store.all_paths()? {
-        let target = store.version_at(&path, at_millis)?;
-        let abs = target_path(root, &path)?;
-        match target {
-            Some(t) => {
-                capture_snapshot(store, root, &abs, t.hash.as_deref())?;
-                let current = match fs::read(&abs) {
-                    Ok(b) => Some(blake3::hash(&b).to_hex().to_string()),
-                    Err(_) => None,
-                };
-                if current == t.hash {
-                    report.unchanged += 1;
-                } else if t.hash.is_none() {
-                    apply_state(store, root, &t)?;
-                    report.removed += 1;
-                } else {
-                    apply_state(store, root, &t)?;
-                    report.restored += 1;
-                }
-                // Record the state the file is in now. Without this the
-                // newest version can be the pre-rewind snapshot (which,
-                // for a file that was absent, records an absence) while
-                // the file on disk holds the target content, and a prune
-                // would then treat the live content as an old version.
-                capture_path(store, root, &abs)?;
+    // Phase one: snapshot every current state that will change.
+    store.set_clock_stamp(Some(snap_at));
+    let mut snapshot_errors: Vec<String> = Vec::new();
+    for plan in &plans {
+        if matches!(plan.action, RewindAction::Restore | RewindAction::Remove) {
+            let target_hash = plan.target.as_ref().and_then(|t| t.hash.as_deref());
+            if let Err(e) = capture_snapshot(store, root, &plan.abs, target_hash) {
+                snapshot_errors.push(format!("{}: {e}", plan.path));
             }
-            None => {
-                // No recorded state at that moment. If the file exists now
-                // and has history at all, it arrived later: snapshot, then
-                // remove. A file whose latest version is already a
-                // deletion needs nothing.
-                let latest = store.latest_version(&path)?;
-                let recorded = latest.map(|l| l.hash.is_some()).unwrap_or(false);
-                if abs.exists() && recorded {
-                    capture_snapshot(store, root, &abs, None)?;
-                    fs::remove_file(&abs)?;
-                    capture_path(store, root, &abs)?;
-                    report.removed += 1;
-                } else {
-                    report.unchanged += 1;
+        }
+    }
+    if !snapshot_errors.is_empty() {
+        store.set_clock_stamp(None);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "rewind refused before changing any file, a current state could not be captured: {}",
+                snapshot_errors.join("; ")
+            ),
+        ));
+    }
+    // Phase two: apply, collecting per-file results. A failure here
+    // (a disk error preflight could not see) does not stop the
+    // rest, and the report and undo hint are always produced.
+    store.set_clock_stamp(Some(snap_at + 1));
+    for plan in &plans {
+        match plan.action {
+            RewindAction::Unchanged | RewindAction::LeaveAlone => {
+                report.unchanged += 1;
+                if plan.action == RewindAction::Unchanged {
+                    if let Err(e) = ensure_latest_state(
+                        store,
+                        root,
+                        &plan.abs,
+                        &plan.path,
+                        plan.target.as_ref(),
+                    ) {
+                        report.failed.push(format!("{}: {e}", plan.path));
+                    }
+                }
+            }
+            RewindAction::Restore | RewindAction::Remove => {
+                let applied = match &plan.target {
+                    Some(t) => apply_state(store, root, t),
+                    None => remove_current(&plan.abs),
+                };
+                match applied {
+                    Ok(()) => {
+                        if plan.action == RewindAction::Restore {
+                            report.restored += 1;
+                        } else {
+                            report.removed += 1;
+                        }
+                        if let Err(e) = ensure_latest_state(
+                            store,
+                            root,
+                            &plan.abs,
+                            &plan.path,
+                            plan.target.as_ref(),
+                        ) {
+                            report.failed.push(format!(
+                                "{}: restored, but recording the restored state failed ({e})",
+                                plan.path
+                            ));
+                        }
+                        // A folder emptied by a removal is left in
+                        // place: removing it could delete a folder
+                        // the user made for other files.
+                    }
+                    Err(e) => {
+                        report.failed.push(format!("{}: {e}", plan.path));
+                    }
                 }
             }
         }
+    }
+    store.set_clock_stamp(None);
+    let hard_failures: Vec<&String> = report
+        .failed
+        .iter()
+        .filter(|f| !f.contains("left alone"))
+        .collect();
+    if !hard_failures.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!(
+                "rewind finished with problems: {} restored, {} removed, {} already there, {} failed ({}). The state before this rewind was captured as snapshot versions; to undo it: undoscope rewind --at {}",
+                report.restored,
+                report.removed,
+                report.unchanged,
+                hard_failures.len(),
+                hard_failures
+                    .iter()
+                    .map(|f| f.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                report.undo_at
+            ),
+        ));
     }
     Ok(report)
 }
@@ -758,6 +1637,9 @@ pub struct RestorePreview {
     pub version: crate::store::Version,
     pub current: Option<Vec<u8>>,
     pub target: Option<Vec<u8>>,
+    // The current symlink target, when the path is a symlink now.
+    // A restore records it as a snapshot before replacing the link.
+    pub current_symlink: Option<String>,
 }
 
 pub fn restore_preview(store: &Store, version_id: i64) -> io::Result<RestorePreview> {
@@ -769,7 +1651,27 @@ pub fn restore_preview(store: &Store, version_id: i64) -> io::Result<RestorePrev
     let is_link = fs::symlink_metadata(&abs)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
-    let current = if is_link { None } else { fs::read(&abs).ok() };
+    let current_symlink = if is_link {
+        fs::read_link(&abs)
+            .ok()
+            .and_then(|t| t.to_str().map(|t| t.to_string()))
+    } else {
+        None
+    };
+    let current = if is_link {
+        None
+    } else {
+        read_capture_file(&abs, max_capture_bytes()).ok()
+    };
+    if version.kind == "too-large" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} was recorded as too large to capture, so there is no content to restore",
+                version.path
+            ),
+        ));
+    }
     let target = match &version.hash {
         Some(hash) => Some(store.read_content(hash)?),
         None => None,
@@ -778,6 +1680,7 @@ pub fn restore_preview(store: &Store, version_id: i64) -> io::Result<RestorePrev
         version,
         current,
         target,
+        current_symlink,
     })
 }
 
@@ -829,7 +1732,12 @@ pub fn compare_versions(
     };
     // A deletion on either side compares as the empty content: what
     // appeared from nothing, or what went back to nothing.
-    let events = if old.is_none() && new.is_none() {
+    let events = if (old.is_none() && new.is_none())
+        || from.kind == "symlink"
+        || to.kind == "symlink"
+        || from.kind == "too-large"
+        || to.kind == "too-large"
+    {
         Vec::new()
     } else {
         events_between(
@@ -856,19 +1764,28 @@ pub fn restore_version(store: &mut Store, version_id: i64) -> io::Result<String>
         .version_by_id(version_id)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such version"))?;
     let abs = target_path(&root, &target.path)?;
-
-    capture_snapshot(store, &root, &abs, target.hash.as_deref())?;
-
-    match &target.hash {
-        Some(hash) => {
-            let bytes = store.read_content(hash)?;
-            write_restored(&abs, &bytes)?;
-        }
-        None => {
-            if abs.exists() {
-                fs::remove_file(&abs)?;
-            }
-        }
+    if target.kind == "too-large" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} was recorded as too large to capture, so there is no content to restore",
+                target.path
+            ),
+        ));
     }
+    // Validate the target content, hash-verified, before taking the
+    // snapshot: a restore that then fails must not pollute the
+    // history with a snapshot of a state nothing overwrote.
+    if let Some(hash) = &target.hash {
+        store.read_content(hash)?;
+    }
+    // Fail-closed snapshot: symlink, absence, and regular file are
+    // all recorded; anything else refuses the restore.
+    capture_snapshot(store, &root, &abs, target.hash.as_deref())?;
+    apply_state(store, &root, &target)?;
+    // Record the restored state as the newest version, so prune
+    // cannot delete the live file's history and the timeline shows
+    // the file's present.
+    ensure_latest_state(store, &root, &abs, &target.path, Some(&target))?;
     Ok(target.path)
 }
