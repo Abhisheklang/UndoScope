@@ -27,7 +27,7 @@ jobs:
       - name: Build the release binary
         run: cargo build --release --locked --bin undoscope
       - name: Run the test suite
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
       # The eval is a gate: it exits non-zero when a labelled change
       # is missed or an extra event is reported. It runs even when
       # the test step failed, so a Windows test failure does not

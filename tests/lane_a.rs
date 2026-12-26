@@ -305,10 +305,7 @@ fn store_inside_root_is_not_captured() {
     fs::write(root.join("a.txt"), "hello\n").unwrap();
     let root = root.canonicalize().unwrap();
     // Open through a relative path, as --store ./store would.
-    let relative = PathBuf::from(format!(
-        "{}/watched/store",
-        base.canonicalize().unwrap().display()
-    ));
+    let relative = root.join(".").join("store");
     let mut store = Store::open(&relative, true).unwrap();
     store.set_root(&root).unwrap();
     let count = scan_tree(&mut store, &root).unwrap();
