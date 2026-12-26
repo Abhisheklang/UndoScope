@@ -286,7 +286,19 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
                 if baseline.is_some() {
                     // A scan would capture paused-period state the
                     // baseline exists to exclude; the sweep honours it.
-                    let _ = sweep_changes_excluding(store, &root, &mut baseline);
+                    // Its captures print like any other: a burst that
+                    // happens to name a directory (editing a file in a
+                    // folder with a subfolder does) must not capture
+                    // silently while a plain burst prints each file.
+                    if let Ok(changes) = sweep_changes_excluding(store, &root, &mut baseline) {
+                        for (rel, deleted) in &changes {
+                            if *deleted {
+                                println!("captured {} (deleted)", printable(rel));
+                            } else {
+                                println!("captured {}", printable(rel));
+                            }
+                        }
+                    }
                 } else if let Ok((_, ids)) = scan_tree_ids(store, &root) {
                     batch.extend(ids);
                 }
@@ -294,6 +306,15 @@ pub fn watch(root: &Path, store: &mut Store) -> io::Result<()> {
                     if !path.exists() && !is_skipped(&root, &store_dir, path) {
                         if let Ok(Outcome::Deleted(id)) = capture_path(store, &root, path) {
                             batch.push(id);
+                        }
+                    }
+                }
+                for id in &batch {
+                    if let Ok(Some(version)) = store.version_by_id(*id) {
+                        if version.kind == "deleted" {
+                            println!("captured {} (deleted)", printable(&version.path));
+                        } else {
+                            println!("captured {}", printable(&version.path));
                         }
                     }
                 }

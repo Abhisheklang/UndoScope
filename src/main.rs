@@ -49,9 +49,10 @@ does not echo on Linux, macOS or Windows terminals.
 
 Files over 64 MB are not captured by default; the timeline records
 a too-large marker naming the size instead. UNDOSCOPE_MAX_FILE_MB
-changes the limit, and 0 removes it. Symlinks are recorded as
-symlinks and never followed. Pausing capture in the web UI stops
-recording, and changes made while paused are not captured on
+changes the limit, and 0 removes it. Symlinks are never followed:
+a symlink standing on its own is not captured, and a recorded file
+replaced by a symlink is recorded as a symlink version. Pausing
+capture in the web UI stops recording, and changes made while paused are not captured on
 resume. Restore and rewind put back file contents and permission
 bits; ownership, extended attributes and modification times are
 not recorded. A rewind leaves unrecorded and ignored files and
@@ -730,11 +731,16 @@ fn cmd_timeline(args: Args) -> io::Result<()> {
         // The first eight characters of the hash, or the whole of a
         // shorter one: a crafted index can hold a hash of any length,
         // and slicing past its end would panic the listing.
-        let hash = v
-            .hash
-            .as_deref()
-            .map(|h| h.get(..8).unwrap_or(h))
-            .unwrap_or("deleted");
+        // A version with no hash is not always a deletion: a
+        // too-large marker stored no content, and a snapshot can
+        // record an absence. Name the state the kind already says
+        // instead of calling every hashless version deleted.
+        let hash = match v.hash.as_deref() {
+            Some(h) => h.get(..8).unwrap_or(h),
+            None if v.kind == "too-large" => "not stored",
+            None if v.kind == "snapshot" => "absent",
+            None => "deleted",
+        };
         println!(
             "#{:<5} {}  {:<9} {:<40} {:>9}  {}{}",
             v.id,

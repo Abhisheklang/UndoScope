@@ -4,8 +4,12 @@ UndoScope keeps a local history of a folder: the versions of its files
 that the watcher sees, stored by content hash on your own machine. That
 includes versions between git commits and between backup snapshots, so
 you can see what a file looked like twenty minutes ago and what changed
-in it. Ignored paths, the built-in skip list below, and symlinks are
-not captured, and empty directories and file metadata are not recorded.
+in it. Ignored paths and the built-in skip list below are not
+captured. A symlink standing on its own is not captured either, and
+symlinks are never followed; a recorded file replaced by a symlink is
+recorded as a symlink version. Empty directories are not recorded.
+Permission bits are recorded so a restore can put the executable bit
+back; ownership, extended attributes and modification times are not.
 
 The timeline does not stop at line counts. For Rust, TypeScript,
 JavaScript and Python files (by lowercase extension, up to 8 MB, when
@@ -90,7 +94,7 @@ numbers for it are claimed here. What can be compared is the design:
 
 ## What works today
 
-This list describes version 2.1.1, in the source and in the v2.1.1
+This list describes version 2.1.2, in the source and in the v2.1.2
 release binaries.
 
 - `watch` follows one folder in the foreground and captures changes
@@ -100,7 +104,12 @@ release binaries.
   whatever the filesystem events missed, deletions included: a
   dropped event means a version that arrives up to half a minute
   late. The watcher prints a line for every capture it makes, the
-  sweep's included. Pausing stops capture while paused.
+  sweep's included. Pausing stops capture while paused, and changes
+  made while paused are not captured on resume: the tree as it stands
+  at resume becomes the baseline. Files over 64 MB are not captured
+  by default; the timeline records a too-large marker naming the size
+  instead, and `UNDOSCOPE_MAX_FILE_MB` changes the limit (0 removes
+  it).
 - `serve` opens a web UI on localhost only (127.0.0.1, port 7878 by
   default): the file list with the recorded moments, the timeline
   with its semantic events and a filter by event kind, a search
@@ -111,10 +120,10 @@ release binaries.
   buttons, and a pause button. Restore, rewind and prune in the web
   UI all go through a preview or confirmation step before anything
   changes. The startup line prints the address to open, including a
-  per-run access token; the pages and actions require that token,
-  so another local process or a random web page cannot drive the
-  UI. Serve only reads the store and runs actions on it; it
-  captures nothing by itself. Keep `watch` running in another
+  per-run access token; opening it sets a cookie for the run and the
+  pages and actions require that token, so another local process or
+  a random web page cannot drive the UI. Serve only reads the
+  store and runs actions on it; it captures nothing by itself. Keep `watch` running in another
   terminal to keep capturing, or use `machine`, which watches and
   serves in one process.
 - Content-addressed storage: each unique content is stored once, by
@@ -136,9 +145,10 @@ release binaries.
   store a plain `watch` of it would use, so one folder's history
   can be pruned, paused or deleted without touching the others,
   and a damaged store costs one folder's history, not the
-  machine's. Config paths are relative to the working directory,
-  `~` is not expanded, comments must be whole lines, and listing
-  the same folder twice is a mistake to avoid. The web UI lists
+  machine's. Relative paths in the config resolve against the folder
+  holding the config file, a leading `~/` expands to your home
+  folder, a trailing comment after a space and `#` is ignored, and
+  listing the same folder twice watches it once. The web UI lists
   every watched folder in a switcher row and serves each store's
   pages. On top of .gitignore, a built-in skip list keeps
   machine-generated directories out of every history:
@@ -161,23 +171,23 @@ release binaries.
   index is not encrypted, so paths, times, sizes, content hashes
   and event metadata stay readable. Only the contents are
   protected.
-- Ignore rules in .gitignore syntax are respected in scans and
-  sweeps, with or without a git repo present, including nested
-  .gitignore files. The live event path applies the root
-  .gitignore as it was when the watcher started. Global gitignore
-  rules and `.git/info/exclude` are not read. The .git folder
+- Ignore rules in .gitignore syntax are respected in scans, sweeps
+  and the live event path, with or without a git repo present,
+  including nested .gitignore files and directory patterns. The
+  live matcher is rebuilt when a .gitignore file changes. Global
+  gitignore rules and `.git/info/exclude` are not read. The .git folder
   itself is never captured.
 - `timeline` lists versions with timestamps (UTC) and line-change
   counts, and for code and prose files the semantic events for
   that version underneath: `renamed `greet` to `hello` (detected,
-  1.00 confidence)`. Renames and moves are similarity-based
-  guesses, so they are labelled detected and carry a confidence.
-  Move events carry a fixed 0.90 confidence; the number marks them
-  as detected, it is not a measured probability. Plain additions,
-  removals and signature or body changes are stated flatly, for
+  1.00 similarity)`. Renames and moves are similarity-based
+  guesses, so they are labelled detected and carry a similarity
+  score between the two versions, not a calibrated probability.
+  Move events carry a fixed 0.90 similarity; the number marks them
+  as detected. Plain additions, removals and signature or body changes are stated flatly, for
   example `changed the signature of `greet``. Import changes are
   also stated flatly, and a renamed file reads `renamed from
-  `old.txt` (detected)` with no confidence number. The first
+  `old.txt` (detected)` with no similarity number. The first
   version of a file gets no structural events, only its creation.
   The web UI's timeline can be filtered to the versions carrying
   one kind of event, picked from the kinds the store actually
@@ -185,16 +195,16 @@ release binaries.
   exist.
 - Prose events for Markdown and plain text files, in the same
   timeline and the same words: `renamed the heading `Setup` to
-  `Setup steps` (detected, 0.50 confidence)`, `edited the
-  paragraph ... (detected, ... confidence)`, `moved the section
-  `Roadmap` (detected, 0.90 confidence)`. A paragraph rewritten
+  `Setup steps` (detected, 0.50 similarity)`, `edited the
+  paragraph ... (detected, ... similarity)`, `moved the section
+  `Roadmap` (detected, 0.90 similarity)`. A paragraph rewritten
   beyond recognition is reported as a removal plus an addition,
   not as an edit.
 - Cross-file moves: when a function leaves one file and a highly
   similar one arrives in another file in the same capture window
   (one scan, or one burst of saves), both versions say so: `moved
-  `greet` to `b.py` (detected, 1.00 confidence)` and `moved
-  `greet` from `a.py` (detected, 1.00 confidence)`. The window is
+  `greet` to `b.py` (detected, 1.00 similarity)` and `moved
+  `greet` from `a.py` (detected, 1.00 similarity)`. The window is
   the evidence; changes that land in separate bursts are never
   paired after the fact.
 - `search` looks across the recorded history: a text finds
@@ -202,15 +212,17 @@ release binaries.
   contains it, including versions that no longer exist on disk,
   and events that mention it. Binary, non-UTF-8 and over-8 MB
   contents are skipped. `--kind` lists events of one kind, newest
-  first, up to `--limit` (30 by default); the limit applies to
-  event matches and content matches separately. The web UI has
+  first, up to `--limit` (30 by default); the limit caps the total
+  results printed across both. Binary and oversized contents are
+  skipped by content search and counted in its output. The web UI has
   the same search on its own page, showing the newest 100 results
   and saying so when more exist.
 - `restore` puts a file back to any recorded version. The current
   state is captured as a snapshot first when it differs from the
   target, so a restore can itself be undone by restoring to that
-  snapshot. File metadata is not restored. `restore --dry-run`
-  shows what the restore would change, the line diff and the
+  snapshot. Permission bits are restored with the content;
+  ownership, extended attributes and modification times are not.
+  `restore --dry-run` shows what the restore would change, the line diff and the
   named events, and writes nothing to the watched folder; the web
   UI does the same through a preview page with a confirm button,
   and only the confirmation restores. The same applies to the
@@ -226,10 +238,12 @@ release binaries.
   recorded file's current state is snapshotted first when it
   differs, the state the rewind leaves behind is recorded, and
   the command prints the moment to rewind to if you want the
-  rewind itself undone. Files that were never recorded are left
-  alone, and empty directories and metadata are neither removed
-  nor restored. Points in time can be named: `moment <name>`
-  labels the current time, and naming a moment that already
+  rewind itself undone. `rewind --dry-run` previews the same
+  plan and changes nothing, and a rewind that would remove every
+  recorded file needs `--yes`. Files that were never recorded are
+  left alone, and empty directories are neither removed nor
+  restored; permission bits are restored with file contents.
+  Points in time can be named: `moment <name>` labels the current time, and naming a moment that already
   exists moves it to now; `moments` lists the labels, and
   `rewind --at <name>` goes back to one. The web UI lists moments
   on its home page and offers them on the rewind form, with a
@@ -248,32 +262,39 @@ release binaries.
   every indexed chunk is present, the size the index claims, and
   decodes to bytes that hash back to its name; every content
   reassembles to its own hash; every version names a content that
-  exists. Problems are reported with the files they touch, and
-  the command exits non-zero when it finds any.
+  exists; chunk files on disk that the index does not know are
+  reported too. Problems are reported with the files they touch,
+  and the command exits non-zero when it finds any.
 - `show` prints any recorded version to stdout. `stats` reports
   file and version counts, raw bytes versus stored chunk bytes,
   and the dedup ratio. On a small or encrypted store that ratio
-  can sit at or below 1.00x; the index is not counted in stored
-  bytes.
+  can sit at or below 1.00x; the ratio is an index estimate, and
+  the index itself and orphan chunk files are not counted in
+  stored bytes.
 - Deleted files are recorded too, and restoring an earlier
   version brings them back.
 
 ## Install
 
-Version 2.1.1 is the current release, in the source and in the
+Version 2.1.2 is the current release, in the source and in the
 release binaries.
 
-- Release binaries: v2.1.1 is published on the
+- Release binaries: v2.1.2 is published on the
   [releases page](https://github.com/Abhisheklang/UndoScope/releases)
   with one binary per platform: `undoscope-linux-x86_64`,
   `undoscope-windows-x86_64.exe`, `undoscope-macos-arm64` and
   `undoscope-macos-x86_64`, plus `LICENSE`,
   `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS`. Download the binary
   for your machine and `SHA256SUMS` into the same folder, then
-  check it before running: `sha256sum -c SHA256SUMS` on Linux,
-  `shasum -a 256 -c SHA256SUMS` on macOS, or on Windows compare
-  `certutil -hashfile undoscope-windows-x86_64.exe SHA256` with
-  the matching line in `SHA256SUMS`. Make the binary executable
+  check the binary against its line in `SHA256SUMS` before running
+  it. `SHA256SUMS` covers every download in the release, so
+  checking the whole file only passes when all of them are in the
+  folder; check just your binary's line instead, for example on
+  Linux `grep undoscope-linux-x86_64 SHA256SUMS | sha256sum -c -`,
+  and on macOS the same line through `shasum -a 256 -c -`. On
+  Windows compare `certutil -hashfile
+  undoscope-windows-x86_64.exe SHA256` with the matching line in
+  `SHA256SUMS`. Make the binary executable
   where your system asks for that (`chmod +x` on Linux and macOS)
   and run it from a terminal. The binaries are unsigned: macOS
   wants a right-click and Open the first time, and Windows may
@@ -327,9 +348,11 @@ undoscope moment before the big edit --store ~/work/.undoscope-store
 undoscope moments --store ~/work/.undoscope-store
 undoscope rewind --at "before the big edit" --store ~/work/.undoscope-store
 undoscope rewind --at 2026-11-30T14:25 --store ~/work/.undoscope-store
+undoscope rewind --at 2026-11-30T14:25 --dry-run --store ~/work/.undoscope-store
 undoscope pin shopping-list.txt --store ~/work/.undoscope-store
 undoscope unpin shopping-list.txt --store ~/work/.undoscope-store
 undoscope prune --older-than-days 90 --max-mb 500 --store ~/work/.undoscope-store
+undoscope prune --older-than-days 90 --dry-run --store ~/work/.undoscope-store
 undoscope verify --store ~/work/.undoscope-store
 undoscope stats --store ~/work/.undoscope-store
 ```
@@ -338,25 +361,31 @@ From a clone, after `cargo build --release --locked --bin
 undoscope`, the same commands run as `./target/release/undoscope
 ...`.
 
-If `--store` is omitted for `watch`, the store goes to
-`~/.undoscope/<first 12 hex characters of the hash of the folder
-path>` on Linux and macOS, and the same folder under
-`%USERPROFILE%` on Windows. For the other commands, pass `--store`
-or set `UNDOSCOPE_STORE`. Paths are relative to the watched folder
-unless absolute. Times are UTC, and timeline and search output
-shows them as UTC. `serve` and `machine` take `--port` if 7878 is
-taken. `search` takes `--limit` for how many results to print per
-category (30 by default). `timeline <path>` lists that file's
-recorded versions; `timeline` without a path lists recent
-versions up to `--limit`.
+If `--store` is omitted for `watch`, the store goes under the
+platform data directory, keyed by a hash of the folder's canonical
+path: `~/.local/share/undoscope/<first 32 hex characters of the
+hash>` on Linux (or `$XDG_DATA_HOME/undoscope/...` when that is set
+to an absolute path), `~/Library/Application Support/undoscope/...`
+on macOS, and `%LOCALAPPDATA%\undoscope\...` on Windows. A store
+left by an earlier release at `~/.undoscope/<first 12 hex
+characters of the hash>` is reused when it exists, so upgrading
+does not orphan existing history. `machine` gives each folder the
+same default store a plain `watch` of it would use. For the other
+commands, pass `--store` or set `UNDOSCOPE_STORE`. Paths are
+relative to the watched folder unless absolute. Times are UTC, and
+timeline and search output shows them as UTC. `serve` and
+`machine` take `--port` if 7878 is taken. `search` takes `--limit`
+for how many results to print in total (30 by default).
+`timeline <path>` lists that file's recorded versions; `timeline`
+without a path lists recent versions up to `--limit`.
 
 For an encrypted store, the passphrase comes from the
 `UNDOSCOPE_PASSPHRASE` environment variable when it is set, which
 is the route for scripts and services. When it is not set,
-UndoScope prompts for the passphrase in the terminal, and on
-Linux and macOS the typed passphrase is not echoed back to the
-screen. Opening an encrypted store asks the same way, whichever
-command opens it.
+UndoScope prompts for the passphrase in the terminal. The typed
+passphrase is not echoed back to the screen on Linux, macOS or
+Windows, and creating a store prompts twice. Opening an encrypted
+store asks the same way, whichever command opens it.
 
 ## How it stores things
 
