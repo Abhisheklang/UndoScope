@@ -491,7 +491,11 @@ fn names_with_quotes_are_plain_data() {
     // quotes and a search text shaped like SQL must behave as data.
     // (This held before the audit; the test pins it.)
     let (root, _dir, mut store) = setup("quotes");
+    #[cfg(not(windows))]
     let name = "it's a \"quoted\" name.txt";
+    // Windows file names cannot contain a double quote.
+    #[cfg(windows)]
+    let name = "it's a quoted name.txt";
     let file = root.join(name);
     fs::write(&file, "body\n").unwrap();
     captured(&mut store, &root, &file);

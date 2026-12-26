@@ -207,10 +207,11 @@ fn machine_config_skips_comments_and_blank_lines() {
     let file = base.join("machine.txt");
     fs::write(&file, "# my folders\n\n  /work/notes  \n/work/code\n").unwrap();
     let roots = undoscope::machine::read_config(&file).unwrap();
-    assert_eq!(
-        roots,
-        vec![PathBuf::from("/work/notes"), PathBuf::from("/work/code")]
-    );
+    // On Windows a rooted path gains the config file's drive, so
+    // compare the trailing components instead of the whole path.
+    assert_eq!(roots.len(), 2);
+    assert!(roots[0].ends_with(PathBuf::from("work").join("notes")), "{roots:?}");
+    assert!(roots[1].ends_with(PathBuf::from("work").join("code")), "{roots:?}");
 }
 
 #[test]

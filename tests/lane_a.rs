@@ -389,8 +389,9 @@ fn prune_collects_orphans_and_cap_excludes_them() {
     assert_eq!(store.versions_for("a.txt").unwrap().len(), 1);
 }
 
-// A14: one bad file does not abort the scan.
-#[cfg(unix)]
+// A14: one bad file does not abort the scan. Linux only: macOS
+// filesystems refuse to create a non-UTF8 name at all.
+#[cfg(target_os = "linux")]
 #[test]
 fn scan_isolates_one_bad_file() {
     use std::os::unix::ffi::OsStrExt;
