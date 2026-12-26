@@ -296,11 +296,9 @@ release binaries.
   and macos-latest): the release build, the test suite and the
   semantic eval run there on pushes to main and pull requests,
   and the eval step runs even if the test step fails, so one
-  failure does not hide the other. On the code before this
-  release the Windows job's test-suite step failed while its
-  release build passed, so treat the Windows binary as less
-  proven than the Linux one until its CI job is green. The macOS
-  arm64 job completed green on the latest run of that code. The
+  failure does not hide the other. On this release's code the
+  Ubuntu, Windows and macOS arm64 jobs all completed green,
+  test suite and eval included. The
   macOS x86_64 binary is cross-built on an arm64 runner and
   build-checked in CI; it is not test-run there. None of this is
   the same as a long soak on a physical machine.
