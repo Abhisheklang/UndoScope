@@ -85,7 +85,7 @@ token discipline; the family resemblance is on purpose.
   section; the header's Retention link goes to that section on the
   home page, not to a separate page.
 - The timeline is a single column of versions, newest first, each
-  with its semantic events indented under it, the same sentences the
+  with its named events indented under it, the same sentences the
   CLI prints, in muted text. Detected events carry the word
   "detected" and the confidence in the sentence itself, never hidden
   in a tooltip and never carried by colour alone. The timeline and

@@ -112,7 +112,7 @@ release binaries.
   it).
 - `serve` opens a web UI on localhost only (127.0.0.1, port 7878 by
   default): the file list with the recorded moments, the timeline
-  with its semantic events and a filter by event kind, a search
+  with a filter by event kind, a search
   page over the recorded history, a page per version with a folded
   line diff and the content, a compare view for any two versions of
   a file, restore through a preview page, a folder rewind form that
@@ -178,7 +178,7 @@ release binaries.
   gitignore rules and `.git/info/exclude` are not read. The .git folder
   itself is never captured.
 - `timeline` lists versions with timestamps (UTC) and line-change
-  counts, and for code and prose files the semantic events for
+  counts, and for code and prose files the named changes for
   that version underneath: `renamed `greet` to `hello` (detected,
   1.00 similarity)`. Renames and moves are similarity-based
   guesses, so they are labelled detected and carry a similarity
@@ -394,7 +394,7 @@ chunk of content under a two-character shard directory,
 `chunks/<first two hex characters>/<hash>`, each holding the chunk
 compressed when that is smaller and raw when it is not, and
 `index.db` is a SQLite database with the file list, the version
-history, the semantic events, the list of chunks each content is
+history, the events, the list of chunks each content is
 made of, which encoding each chunk uses, the named moments, the
 pins, and store metadata such as the watched root and the pause
 flag. SQLite may also keep `index.db-wal` and `index.db-shm` side
