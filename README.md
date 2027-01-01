@@ -457,3 +457,7 @@ machine, semantic, prose, web, timefmt) with a thin CLI on top, so
 the capture engine can be tested without the watcher. The web UI
 is rendered by the binary itself: no frontend build step, no
 assets on disk.
+
+## Contact
+
+AbhishekAI0202@gmail.com
